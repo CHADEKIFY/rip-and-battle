@@ -8125,9 +8125,13 @@ rbRestoreSavedBattle(true);
   const canSkip = () => gameState.beatenDifficulties.includes(gameState.difficulty) && gameState.climbTier < MAX_TIERS - 1;
   const standing = () => gameState.team.some((p) => !p.isFainted);
   let lost = null; // { tier, difficulty } of the window that is open
+  // Cards and money are added (and saved) the moment a fight is won. Pressing PLAY AGAIN keeps a running total of that run (owner, 2026-12-21).
+  let at = null, run = null, armed = false;
+  const baseStart = startBattle;
+  startBattle = function (...a) { if (armed && run && run.left != null) run.cards += Math.max(0, gameState.battleCards.length - run.left); at = { bank: gameState.bank, cards: gameState.battleCards.length }; return baseStart.apply(this, a); };
 
   window.rbAgain = {
-    play(tier) { if (!ready() || !CHECKPOINT_TIERS.includes(tier)) return; closeModal(); gameState.activeTab = "battle"; startBattle(tier); },
+    play(tier) { if (!ready() || !CHECKPOINT_TIERS.includes(tier)) return; closeModal(); armed = true; gameState.activeTab = "battle"; startBattle(tier); },
     ask() { // Tier 10 costs money, so it asks once
       if (!ready() || !canSkip() || gameState.bank < price()) return;
       openModal(`<div class="section-title">PLAY TIER ${MAX_TIERS} AGAIN?</div><p class="muted" style="margin-bottom:12px;">Costs ${formatMoney(price())} (Tier Skip). You still earn the pack, but no special card.</p>
@@ -8136,7 +8140,7 @@ rbRestoreSavedBattle(true);
     top() {
       closeModal(); if (!ready() || !canSkip() || gameState.bank < price()) return;
       if (!standing()) return showToast("No monster can fight. Heal in TEAM first.", "err"); // never take the money for a fight that cannot start
-      buyTierSkip(); if (gameState.climbTier === MAX_TIERS - 1 && gameState.climbSkipped) { gameState.activeTab = "battle"; startBattle(MAX_TIERS); }
+      buyTierSkip(); if (gameState.climbTier === MAX_TIERS - 1 && gameState.climbSkipped) { armed = true; gameState.activeTab = "battle"; startBattle(MAX_TIERS); }
     },
     retry() { const l = lost; if (!l || !ready() || !standing() || l.d !== gameState.difficulty) return; closeModal(); gameState.activeTab = "battle"; startBattle(l.tier); },
     use(kind) { rbForAll(kind, false); if (lost) windowLost(); },
@@ -8155,17 +8159,30 @@ rbRestoreSavedBattle(true);
   rbShowBattleOutcome = function (o) {
     const fresh = o && !o.shown && !o.challenge && !o.isRetreat && Number.isInteger(o.tier); baseOutcome.apply(this, arguments);
     if (!fresh) return;
-    if (!o.won) { // with no way to go on, the GAME OVER window comes instead
+    const again = armed; armed = false;
+    if (!o.won) {
+      run = null; // with no way to go on, the GAME OVER window comes instead
       if (rbDeadEnd()) return;
       lost = { tier: o.tier, d: gameState.difficulty }; windowLost(); return;
     }
-    const last = document.querySelector("#modal-content .pulled-banner ~ .btn-iridescent:last-child"); if (!last || !CHECKPOINT_TIERS.includes(o.tier)) return;
+    const last = document.querySelector("#modal-content .pulled-banner ~ .btn-iridescent:last-child"); if (!last) return;
+    const got = at ? { cards: Math.max(0, gameState.battleCards.length - at.cards), money: gameState.bank - at.bank } : { cards: 0, money: 0 };
+    if (again && run && run.tier === o.tier && run.d === gameState.difficulty) { run.wins++; run.cards += got.cards; run.money += got.money; }
+    else run = { tier: o.tier, d: gameState.difficulty, wins: 1, cards: got.cards, money: got.money };
+    run.left = gameState.battleCards.length;
+    last.textContent = "DONE"; last.setAttribute("aria-label", "Done, the cards are already in B-CARDS");
+    const grid = document.querySelector("#modal-content .pulled-banner ~ .inv-grid");
+    if (grid) grid.insertAdjacentHTML("beforebegin", '<div class="rba-added">ADDED TO B-CARDS</div>');
+    if (run.wins > 1) last.insertAdjacentHTML("beforebegin", `<div class="rba-run" role="status">This run: <b>${run.wins} wins</b>, <b>${run.cards} card${run.cards === 1 ? "" : "s"}</b>${run.money > 0 ? `, <b>${formatMoney(run.money)}</b>` : ""}</div>`);
+    if (!CHECKPOINT_TIERS.includes(o.tier)) return;
     const top = o.tier === MAX_TIERS; if (top && !canSkip()) return;
     last.insertAdjacentHTML("beforebegin", `<button class="btn ${top ? "btn-gold" : ""} rba-btn" ${standing() && (!top || gameState.bank >= price()) ? "" : "disabled"} onclick="${top ? "rbAgain.ask()" : `rbAgain.play(${o.tier})`}">PLAY TIER ${o.tier} AGAIN${top ? ` (${formatMoney(price())})` : ""}</button>`);
   };
 
   const css = document.createElement("style");
   css.textContent = `
+  .rba-added { font-family: var(--font-head); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--emerald); margin-bottom: 6px; }
+  .rba-run { margin: 2px 0 10px; padding: 9px 10px; border-radius: 12px; background: rgba(46,229,157,0.1); border: 1px solid rgba(46,229,157,0.35); font-size: 0.9rem; } .rba-run b { color: var(--gold); }
   .rba-btn { width: 100%; min-height: 48px; margin-bottom: 8px; } .rba-btn:disabled { opacity: 0.45; }
   .rba-team { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 12px; } .rba-team span { display: block; min-width: 0; } .rba-team img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 9px; border: 1px solid rgba(255,255,255,0.28); display: block; }
   .rba-team .down img { opacity: 0.45; filter: grayscale(0.8); } .rba-team i { display: block; height: 5px; margin-top: 4px; border-radius: 9px; background: rgba(255,255,255,0.14); overflow: hidden; } .rba-team i b { display: block; height: 100%; background: linear-gradient(90deg, #2ee59d, #3bf0ff); }`;
