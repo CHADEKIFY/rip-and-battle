@@ -8172,6 +8172,12 @@ rbRestoreSavedBattle(true);
     run.left = gameState.battleCards.length;
     last.textContent = "DONE"; last.setAttribute("aria-label", "Done, the cards are already in B-CARDS");
     const grid = document.querySelector("#modal-content .pulled-banner ~ .inv-grid");
+    // graded cards always sit in their slab (owner, 2026-12-21): the same slab as the B-CARDS list
+    if (grid && Array.isArray(o.dropped)) [...grid.querySelectorAll(".inv-art-thumb")].forEach((th, i) => {
+      const c = o.dropped[i]; if (!c || c.special || (c.grade || "RAW") === "RAW") return;
+      th.classList.add("rbx-mini", "slabbed");
+      th.innerHTML = `<div class="rbx-shadow"></div><div class="rbx-tilt" style="--d:${(i % 7) * 0.6}s"><div class="rbx-slabfit"><div class="rbx-slabin">${renderCardSlabHTML(c).replace(/\sdata-rbx-handle/g, "")}</div></div></div>`;
+    });
     if (grid) grid.insertAdjacentHTML("beforebegin", '<div class="rba-added">ADDED TO B-CARDS</div>');
     if (run.wins > 1) last.insertAdjacentHTML("beforebegin", `<div class="rba-run" role="status">This run: <b>${run.wins} wins</b>, <b>${run.cards} card${run.cards === 1 ? "" : "s"}</b>${run.money > 0 ? `, <b>${formatMoney(run.money)}</b>` : ""}</div>`);
     if (!CHECKPOINT_TIERS.includes(o.tier)) return;
