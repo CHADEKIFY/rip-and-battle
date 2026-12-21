@@ -8174,9 +8174,7 @@ rbRestoreSavedBattle(true);
     const grid = document.querySelector("#modal-content .pulled-banner ~ .inv-grid");
     // graded cards always sit in their slab (owner, 2026-12-21): the same slab as the B-CARDS list
     if (grid && Array.isArray(o.dropped)) [...grid.querySelectorAll(".inv-art-thumb")].forEach((th, i) => {
-      const c = o.dropped[i]; if (!c || c.special || (c.grade || "RAW") === "RAW") return;
-      th.classList.add("rbx-mini", "slabbed");
-      th.innerHTML = `<div class="rbx-shadow"></div><div class="rbx-tilt" style="--d:${(i % 7) * 0.6}s"><div class="rbx-slabfit"><div class="rbx-slabin">${renderCardSlabHTML(c).replace(/\sdata-rbx-handle/g, "")}</div></div></div>`;
+      const c = o.dropped[i]; if (c && (c.grade || "RAW") !== "RAW") slabTile(th, c, i);
     });
     if (grid) grid.insertAdjacentHTML("beforebegin", '<div class="rba-added">ADDED TO B-CARDS</div>');
     if (run.wins > 1) last.insertAdjacentHTML("beforebegin", `<div class="rba-run" role="status">This run: <b>${run.wins} wins</b>, <b>${run.cards} card${run.cards === 1 ? "" : "s"}</b>${run.money > 0 ? `, <b>${formatMoney(run.money)}</b>` : ""}</div>`);
@@ -8185,8 +8183,60 @@ rbRestoreSavedBattle(true);
     last.insertAdjacentHTML("beforebegin", `<button class="btn ${top ? "btn-gold" : ""} rba-btn" ${standing() && (!top || gameState.bank >= price()) ? "" : "disabled"} onclick="${top ? "rbAgain.ask()" : `rbAgain.play(${o.tier})`}">PLAY TIER ${o.tier} AGAIN${top ? ` (${formatMoney(price())})` : ""}</button>`);
   };
 
+  // ---------- slabs: a graded card is always in its slab, special cards too (owner, 2026-12-21) ----------
+  // The slab of a special card is the normal slab with the special card's own full picture in the window.
+  function slabHTML(c) {
+    if (!c.special) return renderCardSlabHTML(c).replace(/\sdata-rbx-handle/g, "");
+    const t = document.createElement("template");
+    t.innerHTML = renderCardSlabHTML({ ...c, special: false, finishKey: "standardHolo", artVariant: 0 }).replace(/\sdata-rbx-handle/g, "");
+    const face = t.content.querySelector(".rbx-holo > .rbx-card");
+    if (face) face.outerHTML = `<div class="rbx-card rba-spface">${specialImgTag(c.special, "")}</div>`;
+    return t.innerHTML;
+  }
+  function slabTile(th, c, i) {
+    const check = th.querySelector(".thumb-select-check");
+    th.classList.add("rbx-mini", "slabbed");
+    th.innerHTML = `<div class="rbx-shadow"></div><div class="rbx-tilt" style="--d:${(i % 7) * 0.6}s"><div class="rbx-slabfit"><div class="rbx-slabin">${slabHTML(c)}</div></div></div>`;
+    if (check) th.appendChild(check);
+  }
+  window.rbSlab = { html: slabHTML, tile: slabTile };
+  // Big views (pack reveal, card view): a graded special card keeps its moving 3D card, inside the slab.
+  const baseSlab = renderCardSlabHTML;
+  renderCardSlabHTML = function (c, ...a) {
+    if (!c || !c.special || !SPECIAL_CARDS[c.special] || (c.grade || "RAW") === "RAW") return baseSlab.call(this, c, ...a);
+    const t = document.createElement("template"); t.innerHTML = baseSlab.call(this, c, ...a);
+    const wrap = t.content.querySelector(".ssr-wrap"), slot = t.content.querySelector(".ssr-slot");
+    if (!wrap || !slot) return t.innerHTML;
+    const k = document.createElement("template"); k.innerHTML = slabHTML(c);
+    const face = k.content.querySelector(".rba-spface"), cs = k.content.querySelector(".rbx-case");
+    if (!face || !cs) return t.innerHTML;
+    face.replaceWith(slot); cs.classList.add("rba-sslab"); wrap.insertBefore(cs, wrap.firstChild);
+    return t.innerHTML;
+  };
+  // RIPPED and B-CARDS lists: special cards in a slab when graded, and the whole card picture when raw (the square crop cut the bottom off)
+  const basePool = renderCardPoolView;
+  renderCardPoolView = function (pool) {
+    const html = basePool.apply(this, arguments);
+    if (html.indexOf("toggleSelectCard") < 0) return html;
+    try {
+      const t = document.createElement("template"); t.innerHTML = html; let n = 0;
+      t.content.querySelectorAll(".inv-tile .inv-art-thumb").forEach((th, i) => {
+        const m = (th.getAttribute("onclick") || "").match(/toggleSelectCard\('[^']*','([^']+)'\)/);
+        const c = m && [...(gameState.rippedCards || []), ...(gameState.battleCards || [])].find((x) => x.uid === m[1]);
+        if (!c || !c.special) return; n++;
+        if ((c.grade || "RAW") !== "RAW") return slabTile(th, c, i);
+        const img = th.querySelector("img"); if (img) img.outerHTML = specialImgTag(c.special, "");
+        th.classList.add("rba-spraw"); const b = th.querySelector(".thumb-grade-badge"); if (b) b.remove();
+      });
+      return n ? t.innerHTML : html;
+    } catch (_) { return html; }
+  };
+
   const css = document.createElement("style");
   css.textContent = `
+  .rba-sslab { margin: 0 auto 10px; width: min(100%, 300px); } .rba-sslab .rbx-window, .rba-sslab .rbx-holo { overflow: visible; } .rba-sslab .ssr-slot { margin: -6% -9%; width: 118%; } .rba-sslab .rbx-holo { background: rgba(6,10,24,0.92) !important; } .rba-sslab .rbx-shine { display: none; }
+  .rba-spface { padding: 0 !important; overflow: hidden; aspect-ratio: 63 / 88; } .rba-spface img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .inv-art-thumb.rba-spraw { aspect-ratio: 63 / 88; height: auto; } .inv-art-thumb.rba-spraw img { width: 100%; height: 100%; object-fit: contain; }
   .rba-added { font-family: var(--font-head); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--emerald); margin-bottom: 6px; }
   .rba-run { margin: 2px 0 10px; padding: 9px 10px; border-radius: 12px; background: rgba(46,229,157,0.1); border: 1px solid rgba(46,229,157,0.35); font-size: 0.9rem; } .rba-run b { color: var(--gold); }
   .rba-btn { width: 100%; min-height: 48px; margin-bottom: 8px; } .rba-btn:disabled { opacity: 0.45; }
