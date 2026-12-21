@@ -8407,7 +8407,7 @@ rbRestoreSavedBattle(true);
 // window.rbSettings: get(key), open(), sound(name, arg, options); pull-fx.js asks get("fire"), get("tilt"), get("fast") and tells sky(...) about fireworks.
 (function () {
   "use strict";
-  const ID = "settings", DEF = { sound: true, master: 80, ui: 70, cards: 100, battle: 100, reward: 100, voices: true, speed: 1, fast: false, ask: "off", move: true, fire: true, tilt: true, text: "normal", buzz: false };
+  const ID = "settings", DEF = { sound: true, master: 80, ui: 70, cards: 100, battle: 100, reward: 100, voices: true, speed: 1, fast: false, ask: "off", move: true, fire: true, tilt: true, text: "normal", buzz: false, pops: false };
   const VOLS = ["master", "ui", "cards", "battle", "reward"], CHOICES = { speed: [1, 1.5, 2], ask: ["off", "rare", "all"], text: ["normal", "large"] };
   const root = document.documentElement, canBuzz = typeof navigator.vibrate === "function" && matchMedia("(pointer: coarse)").matches;
   const nativeTimer = window.setTimeout.bind(window), clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -8593,7 +8593,13 @@ rbRestoreSavedBattle(true);
     bank = gameState.bank;
   };
   const baseToast = showToast;
-  showToast = function (text, tone, ...a) { if (tone === "err" && !quiet) sound("error"); return baseToast.call(this, text, tone, ...a); };
+  // POP-UP MESSAGES (owner, 2026-12-21): off by default. Then only problems ("err") and the answer to a save import or restore still pop up.
+  const KEEP = /^Save (imported|restored)/;
+  showToast = function (text, tone, ...a) {
+    if (tone === "err" && !quiet) sound("error");
+    if (tone !== "err" && !S.pops && !KEEP.test(String(text))) return;
+    return baseToast.call(this, text, tone, ...a);
+  };
   const bar = document.querySelector(".brand-bar");
   if (bar) new MutationObserver((list) => { for (const m of list) for (const n of m.addedNodes) if (n.classList && n.classList.contains("rbt-toast")) sound("title", undefined, { at: 0.3 }); }).observe(bar, { childList: true });
 
@@ -8641,7 +8647,7 @@ rbRestoreSavedBattle(true);
     look();
     openModal(`${head("SETTINGS")}<div class="rbs">
       <h4>SOUND</h4>${flip("sound", "SOUND")}<div class="rbs-vols ${S.sound ? "" : "off"}">${VOLS.map(slider).join("")}</div>${flip("voices", "MONSTER VOICES")}<button class="btn rbs-wide" onclick="rbSettings.test()">HEAR ALL SOUNDS</button>
-      <h4>GAME</h4>${pick("speed", "BATTLE SPEED", ["1×", "1.5×", "2×"])}${flip("fast", "FAST PACK OPENING")}${pick("ask", "ASK BEFORE SELLING", ["OFF", "RARE", "ALL"])}
+      <h4>GAME</h4>${pick("speed", "BATTLE SPEED", ["1×", "1.5×", "2×"])}${flip("fast", "FAST PACK OPENING")}${pick("ask", "ASK BEFORE SELLING", ["OFF", "RARE", "ALL"])}${flip("pops", "POP-UP MESSAGES")}
       <h4>LOOKS</h4>${flip("move", "MOVING EFFECTS")}${flip("fire", "FIREWORKS")}${flip("tilt", "CARD TILT")}${pick("text", "TEXT SIZE", ["NORMAL", "LARGE"])}${canBuzz ? flip("buzz", "VIBRATION") : ""}
       <button class="btn rbs-wide" onclick="rbSettings.reset()">RESET SETTINGS</button></div>`);
   }
