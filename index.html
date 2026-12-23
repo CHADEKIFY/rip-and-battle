@@ -2636,7 +2636,7 @@ function rbShowBattleOutcome(outcome) {
       <div style="text-align:center;">
         <div class="pulled-banner" style="font-size:1.3rem;">TIER ${outcome.tier} VICTORY!</div>
         ${outcome.cleared ? `<div style="color:var(--gold);font-family:var(--font-head);margin-bottom:6px;">${outcome.earned ? "★ DIFFICULTY CLEARED! Open your Ascension Pack in PACKS!" : `TIER 10 WON! For a pack, win every tier in order. Next: Tier ${outcome.nextClimbTier}.`}</div>` : ""}
-        <div class="muted" style="margin-bottom:8px;">Battle Drop: <strong style="color:var(--emerald);">+1 ${outcome.itemLabel}${outcome.ppLabel ? `, +1 ${outcome.ppLabel}` : ""}</strong></div>
+        <div class="muted" style="margin-bottom:8px;">${outcome.items && outcome.items.length ? `Battle Drop: <strong style="color:var(--emerald);">${rbItemsText(outcome.items)}</strong>` : "No item this time."}</div>
         <div class="inv-grid" style="margin-bottom:10px;">
           ${outcome.dropped.map((c) => `<div class="inv-tile"><div class="inv-art-thumb">${getMonsterImgTag(c.dexId, c.finishKey, c.artVariant)}<span class="thumb-grade-badge">${c.grade}</span></div><div style="font-family:var(--font-head);font-size:0.74rem;">${c.name}</div><div style="font-size:0.68rem;color:var(--emerald);">${formatMoney(c.value)}</div></div>`).join("")}
         </div>
@@ -2713,6 +2713,8 @@ function hydrateState(saved) {
   if (Array.isArray(st.team)) st.team.forEach(rbNormalizeMovesPp);
   if (Array.isArray(st.storagePokemon)) st.storagePokemon.forEach(rbNormalizeMovesPp);
   st.runs = rbCleanRuns(st.runs);
+  if (saved.tierWins === undefined) delete st.tierWins; // from before the counts, not "0 wins"
+  rbFillTierWins(st);
   return st;
 }
 
@@ -2805,10 +2807,12 @@ function rbOpenToBCards(uid, from) { // from: "team", "storagePokemon" or "vault
   const p = gameState[from].find((x) => x.uid === uid);
   if (!p) return;
   rbBCardAsked = { uid, from };
+  const serum = window.rbSerum ? rbSerum.all(uid).map(([d, n]) => `+${n} on ${d.toUpperCase()}`).join(", ") : "";
   openModal(`
     <div class="section-title">SEND TO B-CARDS?</div>
     <p style="margin-bottom:8px;font-family:var(--font-head);font-weight:700;">${p.name} <span class="muted">Lv.${p.level}</span> <span style="color:var(--emerald);">${formatMoney(p.sourceCard.value)}</span></p>
     <p class="muted" style="margin-bottom:12px;line-height:1.45;">It becomes a card in B-CARDS: it can't battle anymore and can't become a monster again.</p>
+    ${serum ? `<p id="rb-bcard-serum" style="margin-bottom:12px;line-height:1.45;color:var(--crimson);"><strong>Its Rare Serum levels are lost for good:</strong> ${serum}.</p>` : ""}
     <div id="rb-bcard-row" style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">
       <button class="btn" style="min-height:44px;" onclick="closeModal()">CANCEL</button>
       <button class="btn btn-gold" style="min-height:44px;" onclick="convertAskedToBattleCard()">SEND TO B-CARDS</button>
@@ -2952,29 +2956,74 @@ function depositToVault(pkmnUid, fromStorage = false) {
   rbSafeRender();
 }
 
-function buyTierSkip() {
-  if (rbBlockIfInBattle("buy a Tier Skip")) return;
-  const cost = TIER_SKIP_COST[gameState.difficulty] || 500;
-  if (!gameState.beatenDifficulties.includes(gameState.difficulty)) return showToast(`Beat ${gameState.difficulty.toUpperCase()} first!`, "err");
-  if (gameState.climbTier >= MAX_TIERS - 1) return showToast("You are already at Tier 10!", "err");
+// Tier Skips to the checkpoints 4, 7 and 10 (owner, 2026-12-23). Earned by wins at the tier before the checkpoint, then paid for each time.
+// gameState.tierWins[difficulty] = { 3, 6, 9: wins at that tier }, first wins and replays; a skipped tier adds none. Only a new game wipes it.
+// A win at a tier needs every tier before it won (or skipped the same earned way), so a skip never passes a tier that was never won in this game.
+// The tiers before it count as won (a win there is a replay). The finished climb gives the Ascension Pack, but no special card.
+const RB_SKIP_PACKS = { 4: 6, 7: 14 }; // price in dearest packs of the difficulty; Tier 10 is TIER_SKIP_COST (24 packs)
+const RB_SKIP_WINS = { 4: 5, 7: 10, 10: 15 }; // wins needed at the tier before
+DEFAULT_STATE.tierWins = Object.fromEntries(DIFFICULTIES.map((d) => [d, { 3: 0, 6: 0, 9: 0 }]));
+
+// Only whole, usable counts stay. A save from before the counts gets 1 win for each of the three tiers it shows as won: difficulty beaten, or won in the climb it is on.
+function rbFillTierWins(st) {
+  const obj = (v) => v && typeof v === "object" && !Array.isArray(v), had = obj(st.tierWins) ? st.tierWins : null, old = st.tierWins === undefined, out = {};
+  for (const d of DIFFICULTIES) {
+    const run = d === st.difficulty ? st : (st.runs || {})[d], row = had && Object.hasOwn(had, d) && obj(had[d]) ? had[d] : {};
+    const beaten = Array.isArray(st.beatenDifficulties) && st.beatenDifficulties.includes(d), climbed = obj(run) && !run.climbSkipped ? Number(run.climbTier) || 0 : 0;
+    out[d] = Object.fromEntries(Object.keys(RB_SKIP_WINS).map((c) => {
+      const t = c - 1, n = row[t];
+      return [t, old ? (beaten || climbed >= t ? 1 : 0) : Number.isInteger(n) && n > 0 ? n : 0];
+    }));
+  }
+  st.tierWins = out;
+}
+rbFillTierWins(gameState); // the page loads its save before this file
+
+function rbSkipLock(t) { // "" when the skip to t is earned
+  const n = ((gameState.tierWins || {})[gameState.difficulty] || {})[t - 1] || 0, need = RB_SKIP_WINS[t];
+  return n >= need ? "" : `BEAT TIER ${t - 1} (${n}/${need})`;
+}
+
+function rbSkipCost(t) {
+  const d = gameState.difficulty;
+  return t === MAX_TIERS ? TIER_SKIP_COST[d] : DIFF_PACK_RULES[d].maxPack * RB_SKIP_PACKS[t];
+}
+
+function rbSkipTiers() { // the checkpoints that are still ahead of the next tier
+  return CHECKPOINT_TIERS.filter((t) => t > rbTopTier());
+}
+
+function buyTierSkip(t = MAX_TIERS) {
+  if (rbBlockIfInBattle("buy a Tier Skip") || !CHECKPOINT_TIERS.includes(t)) return;
+  if (!rbSkipTiers().includes(t)) return showToast(`You are already at Tier ${rbTopTier()}!`, "err");
+  if (rbSkipLock(t)) return showToast(`Tier Skip locked: ${rbSkipLock(t)}`, "err");
+  const cost = rbSkipCost(t);
   if (gameState.bank < cost) return showToast(`Tier Skip costs ${formatMoney(cost)}.`, "err");
   gameState.bank = Number((gameState.bank - cost).toFixed(2));
-  gameState.currentTier = MAX_TIERS; gameState.checkpointTier = MAX_TIERS;
-  gameState.climbTier = MAX_TIERS - 1; gameState.climbSkipped = true;
-  playSfx("coin"); showToast(`Skipped to Tier ${MAX_TIERS}!`, "gold"); saveState(); renderActiveTab();
+  gameState.currentTier = t; gameState.checkpointTier = t;
+  gameState.climbTier = t - 1; gameState.climbSkipped = true;
+  playSfx("coin"); showToast(`Skipped to Tier ${t}!`, "gold"); saveState(); renderActiveTab();
 }
 
-// Tier Skip button for the BATTLE page: gone once Tier 10 is open, gray until the difficulty is beaten and paid for.
+// Tier Skip buttons for the BATTLE page: only tiers ahead, gray with the wins still needed, then gray until the money is there.
 function rbTierSkipHtml() {
-  if (gameState.climbTier >= MAX_TIERS - 1) return "";
-  const d = gameState.difficulty, cost = TIER_SKIP_COST[d] || 500, open = gameState.beatenDifficulties.includes(d);
-  return `<button class="btn btn-gold rb-skip-btn" style="width:100%;margin-top:10px;" ${open && gameState.bank >= cost ? "" : "disabled"} onclick="rbAskTierSkip()">${open ? `SKIP TO TIER ${MAX_TIERS} (${formatMoney(cost)})` : `🔒 TIER SKIP: BEAT ${d.toUpperCase()} FIRST`}</button>`;
+  const tiers = rbSkipTiers();
+  if (!tiers.length) return "";
+  return `<div class="rb-skip-row" style="display:grid;grid-template-columns:repeat(${tiers.length},minmax(0,1fr));gap:6px;margin-top:10px;">${tiers.map((t) => {
+    const cost = rbSkipCost(t), lock = rbSkipLock(t), no = lock ? `🔒 ${lock}` : gameState.bank < cost ? `NEED ${rbShortMoney(cost - gameState.bank)} MORE` : "";
+    return `<button class="btn btn-gold rb-skip-btn" style="min-width:0;min-height:44px;padding:8px 4px;line-height:1.2;${no ? "opacity:0.7;filter:grayscale(1);" : ""}" ${no ? "disabled" : ""} onclick="rbAskTierSkip(${t})"><span>SKIP TO ${t}</span>${lock ? "" : `<span>${rbShortMoney(cost)}</span>`}${no ? `<span style="font-size:0.68rem;letter-spacing:0;">${no}</span>` : ""}</button>`;
+  }).join("")}</div>`;
 }
 
-function rbAskTierSkip() {
-  if (rbBlockIfInBattle("buy a Tier Skip")) return;
-  openModal(`<div class="section-title">SKIP TO TIER ${MAX_TIERS}?</div><p class="muted" style="margin-bottom:12px;">Costs ${formatMoney(TIER_SKIP_COST[gameState.difficulty] || 500)}. You still earn the pack, but no special card.</p>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><button class="btn" style="min-height:44px;" onclick="closeModal()">CANCEL</button><button class="btn btn-gold" style="min-height:44px;" onclick="closeModal();buyTierSkip()">SKIP</button></div>`);
+function rbAskTierSkip(t = MAX_TIERS) {
+  if (rbBlockIfInBattle("buy a Tier Skip") || !rbSkipTiers().includes(t) || rbSkipLock(t)) return;
+  const g = gameState;
+  let broke = false; // would the player be out of the game without this money?
+  if (!rbDeadEnd()) try { gameState = { ...g, bank: g.bank - rbSkipCost(t) }; broke = rbDeadEnd() === "over"; } finally { gameState = g; }
+  openModal(`<div class="section-title">SKIP TO TIER ${t}?</div><p class="muted" style="margin-bottom:8px;line-height:1.45;">Costs <strong style="color:var(--gold);">${formatMoney(rbSkipCost(t))}</strong>. Tier ${t} is your next fight. Tiers 1 to ${t - 1} count as won, without their first-win rewards.</p>
+    <p class="muted" style="margin-bottom:12px;line-height:1.45;">After Tier ${MAX_TIERS} you still earn the Ascension Pack, but <strong>no special card</strong>. This climb also has no elite fights and no boss money${gameState.difficulty === "easy" ? "" : ", and battle cards pay the lower rate"}.</p>${broke ? `<p style="margin-bottom:12px;color:var(--crimson);"><strong>This would be GAME OVER:</strong> no monster that can win and no money for a pack.</p>` : ""}
+    <div id="rb-skip-ask" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><button class="btn" style="min-height:44px;" onclick="closeModal()">CANCEL</button><button class="btn btn-gold" style="min-height:44px;" onclick="closeModal();rbHoldTaps(document.getElementById('screen'));buyTierSkip(${t})">SKIP</button></div>`);
+  rbHoldTaps(document.getElementById("rb-skip-ask"));
 }
 
 function executeSoftLockReset() {
@@ -3117,10 +3166,52 @@ function rbOtherWayOut() {
     if (!run || !RB_RUN_LISTS.some((k) => run[k].length)) continue;
     try {
       gameState = { ...now, ...run, difficulty: d };
-      if (!rbIsHopeless()) return d;
+      if (!rbIsHopeless() || rbShopHelps()) return d;
     } finally { gameState = now; }
   }
-  return null;
+  return DIFFICULTIES.find((d) => d !== now.difficulty && !rbLockedBy(d) && rbSpinsOn(d)) || null;
+}
+
+// Wheel spins the player owns on d (wheel.js). None while the wheel is switched off: they can't be used then.
+function rbSpinsOn(d) {
+  if (!window.rbWheel || !rbFx.on("wheel")) return 0;
+  const all = gameState.extra && gameState.extra.wheel, n = all && all[d] ? Math.floor(Number(all[d].spins)) : 0;
+  return n > 0 && Number.isFinite(n) ? n : 0;
+}
+
+// Money below the price of a pack still buys a Potion on Easy ($0.75). It keeps the game alive only when that Potion really helps:
+// a hurt monster becomes healthy and sells for a pack, or the team gets a real chance in Tier 1. It is played out with the money that is left.
+// "" when nothing in the item shop helps, "buy" when the bank is enough, "sell" when something has to be sold for it first.
+function rbShopHelps() {
+  if (!window.rbShop || !rbFx.on("shop") || typeof rbShopPrice !== "function") return "";
+  const now = gameState, whole = (p) => !p.isFainted && p.currentHp >= p.maxHp, worth = (list) => list.reduce((s, x) => s + x.v, 0);
+  const all = (k) => now[k] || [], ripped = all("rippedCards").map((c) => ({ x: c, v: rbSalePrice(c) }));
+  const things = [...ripped, ...[...all("team"), ...all("storagePokemon")].filter(whole).map((p) => ({ x: p, v: rbSalePrice(p.sourceCard) }))].sort((a, b) => a.v - b.v);
+  const cash = now.bank + all("battleCards").reduce((s, c) => s + rbSalePrice(c), 0); // Battle Cards never fight, so they are sold first
+  const helps = (id, bank, sold, battleCards) => {
+    const out = new Set(sold.map((t) => t.x)), stay = (list) => list.filter((x) => !out.has(x));
+    try {
+      gameState = { ...now, bank, battleCards, rippedCards: stay(all("rippedCards")), team: stay(all("team")), storagePokemon: stay(all("storagePokemon")), items: { ...now.items, [id]: rbItemBag()[id] + 1 } };
+      return !rbIsHopeless();
+    } finally { gameState = now; }
+  };
+  for (const id of Object.keys(DEFAULT_STATE.items)) {
+    const price = rbShopPrice(id), left = (money) => Math.max(0, money - price), fused = cash + worth(ripped) * rbFuseGain(ripped.length);
+    if (!(price > 0)) continue;
+    if (now.bank + 1e-9 >= price) { if (helps(id, left(now.bank), [], all("battleCards"))) return "buy"; continue; }
+    if (cash + 1e-9 >= price) { if (helps(id, left(cash), [], [])) return "sell"; continue; }
+    if (fused + 1e-9 >= price && helps(id, left(fused), ripped, [])) return "sell"; // fused first, as well as in rbCashOut
+    if (cash + worth(things) + 1e-9 >= price) for (const order of [things, [...things].reverse()]) { // the cheapest things first, or the dearest
+      let n = 0; while (n < order.length && cash + worth(order.slice(0, n)) + 1e-9 < price) n++;
+      if (helps(id, left(cash + worth(order.slice(0, n))), order.slice(0, n), [])) return "sell";
+    }
+  }
+  return "";
+}
+
+// Out of money and monsters here, but something can still save the game: "spin", "buy" or "sell" (see rbShopHelps). Else "".
+function rbLastHope() {
+  return rbSpinsOn(gameState.difficulty) ? "spin" : rbShopHelps();
 }
 
 // ---- Version 1.4: take a vaulted monster out again (owner, 2026-12-19) ----
@@ -3182,7 +3273,8 @@ function renderVaultView() {
 // ---- Version 1.2: bankruptcy restart prompt ----
 // V1.9 (owner, 2026-12-19): the game ends as soon as a comeback is practically impossible, not when the last card is sold.
 // Over = selling everything still cannot buy the cheapest pack, AND the monsters have almost no chance in Tier 1 (played out
-// in the background by rbFirstTierChance), AND there is no unopened Ascension Pack on any open difficulty.
+// in the background by rbFirstTierChance), AND there is no unopened Ascension Pack or wheel spin on any open difficulty,
+// AND the money left buys nothing in the item shop that really helps (rbShopHelps). Serums alone keep no game alive.
 // The limits come from v5-work/balance/comeback.py: below them a player comes back in about 2 percent of the games.
 // Vaulted monsters do not count, but the window offers one that would really help; they stay in the vault when the game restarts.
 const RB_GAME_OVER_CHANCE = { easy: 0.25, other: 0.03 }; // a win pays much more above Easy, so a smaller chance is still worth playing
@@ -3211,8 +3303,10 @@ function rbHealWith(p, bag, saveMax = false) {
 
 // What the player could have in cash: everything that can be sold, and a fusion that goes as well as a normal one can.
 // A monster can be sold only at full health (convertPokemonToBattleCard), so hurt and fainted ones count only as far as the items go.
+const rbSalePrice = (c) => Math.max(Number(c && c.value) || 0, (c && window.rbFx && rbFx.salePrice && Number(rbFx.salePrice(c))) || 0); // a hot type sells for more
+const rbFuseGain = (n) => (n > 1 ? Math.max(1, fusionMissMax((FUSION_ODDS[gameState.difficulty] || FUSION_ODDS.easy).chance)) : 1);
 function rbCashOut(extra = []) {
-  const price = (c) => Math.max(Number(c && c.value) || 0, (c && window.rbFx && rbFx.salePrice && Number(rbFx.salePrice(c))) || 0); // a hot type sells for more
+  const price = rbSalePrice;
   const ripped = gameState.rippedCards || [], sum = (cards) => cards.reduce((s, c) => s + price(c), 0);
   const monsters = [...(gameState.team || []), ...(gameState.storagePokemon || []), ...extra], fit = (p) => !p.isFainted && p.currentHp >= p.maxHp;
   const hurt = monsters.filter((p) => !fit(p)).map((p) => ({ p, v: price(p.sourceCard), need: 1 + Math.ceil((p.maxHp - (p.isFainted ? p.maxHp / 2 : p.currentHp)) / 35) }));
@@ -3225,8 +3319,7 @@ function rbCashOut(extra = []) {
     }
     rescued = Math.max(rescued, total);
   }
-  const fuse = ripped.length > 1 ? Math.max(1, fusionMissMax((FUSION_ODDS[gameState.difficulty] || FUSION_ODDS.easy).chance)) : 1;
-  return gameState.bank + sum(gameState.battleCards || []) + sum(ripped) * fuse + sum(monsters.filter(fit).map((p) => p.sourceCard)) + rescued;
+  return gameState.bank + sum(gameState.battleCards || []) + sum(ripped) * rbFuseGain(ripped.length) + sum(monsters.filter(fit).map((p) => p.sourceCard)) + rescued;
 }
 
 // The six strongest the player could send into a fight, each healed with what is left of the items.
@@ -3307,12 +3400,13 @@ function rbIsHopeless(extra = []) {
 
 let rbBankruptShown = false; // runtime only: the window opens by itself once, then the banner stays
 
-// "over": the game cannot go on. A difficulty: stuck here, but the monsters and cards waiting there can still earn. "": nothing is wrong.
+// "over": the game cannot go on. A difficulty: stuck here, but the monsters, cards or spins waiting there can still earn. "": nothing is wrong,
+// or there is a last hope right here (rbLastHope): then a banner leads to it.
 function rbDeadEnd() {
   if (activeBattle || rbBattleBusy || packRipState || fusionAnimState || gameState.pendingCard) return "";
   const packs = (gameState.ascensionPacks || {})[gameState.difficulty]; // only here can it be opened; rbOtherWayOut looks at the other difficulties
   if (packs && packs.length > 0) return "";
-  return rbIsHopeless() ? rbOtherWayOut() || "over" : "";
+  return rbIsHopeless() && !rbLastHope() ? rbOtherWayOut() || "over" : "";
 }
 
 function rbIsBankrupt() {
@@ -3323,7 +3417,7 @@ function openBankruptcyPrompt() {
   const end = rbDeadEnd();
   if (!end) return;
   rbBankruptShown = true;
-  if (end !== "over") return openModal(`<div class="section-title">OUT OF MONEY ON ${gameState.difficulty.toUpperCase()}</div><p class="muted" style="margin-bottom:12px;">${gameState.ascensionPacks[end].length ? `An Ascension Pack waits for you on ${end.toUpperCase()}.` : `Your ${end.toUpperCase()} monsters and cards can still earn.`}</p>
+  if (end !== "over") return openModal(`<div class="section-title">OUT OF MONEY ON ${gameState.difficulty.toUpperCase()}</div><p class="muted" style="margin-bottom:12px;">${gameState.ascensionPacks[end].length ? `An Ascension Pack waits for you on ${end.toUpperCase()}.` : rbSpinsOn(end) ? `You still have a wheel spin on ${end.toUpperCase()}.` : `Your ${end.toUpperCase()} monsters and cards can still earn.`}</p>
     <button class="btn btn-gold" style="width:100%;min-height:44px;" onclick="executeSwitchDifficulty('${end}')">GO TO ${end.toUpperCase()}</button>`);
   const start = formatMoney(DEFAULT_STATE.bank);
   const waiting = Object.keys({ ...rbLockedRuns(), ...rbLockedPacks() }).map((d) => d.toUpperCase()).join(" and ");
@@ -3343,7 +3437,7 @@ function executeBankruptcyRestart() {
   }
   const vault = structuredClone(gameState.vault || []);
   vault.forEach((p) => { p.currentHp = p.maxHp; p.isFainted = false; rbRestoreMonsterPpAndStatus(p); });
-  const runs = rbLockedRuns(), packs = rbLockedPacks(), old = gameState.extra && gameState.extra.growth && gameState.extra.growth.xp;
+  const before = gameState, runs = rbLockedRuns(), packs = rbLockedPacks(), old = gameState.extra && gameState.extra.growth && gameState.extra.growth.xp;
   rbStartNewGame(vault);
   if (!Object.keys(runs).length && !Object.keys(packs).length) return;
   gameState.runs = runs;
@@ -3351,6 +3445,14 @@ function executeBankruptcyRestart() {
   if (old && gameState.extra) { // the levels those monsters gained stay as well
     const ids = Object.values(runs).flatMap((run) => [...run.team, ...run.storagePokemon]).map((p) => p.uid).filter((u) => Object.hasOwn(old, u));
     if (ids.length) gameState.extra.growth = { xp: Object.fromEntries(ids.map((u) => [u, old[u]])) };
+  }
+  for (const d of Object.keys({ ...runs, ...packs })) { // and what else belongs to those difficulties: spins, serums, running grail boost, tier wins (serum levels: growth.js)
+    for (const id of ["wheel", "serums", "grail"]) {
+      const row = ((before.extra || {})[id] || {})[d];
+      if (row) { const x = gameState.extra || (gameState.extra = {}); (x[id] || (x[id] = {}))[d] = structuredClone(row); }
+    }
+    const wins = (before.tierWins || {})[d];
+    if (wins) gameState.tierWins[d] = structuredClone(wins);
   }
   saveState();
 }
@@ -3383,19 +3485,35 @@ function rbStartNewGame(vault) {
   rbSafeRender();
 }
 
+// The way to the last hope, on every page: the wheel, or the item shop.
+function rbShowLastHope(screen) {
+  if (activeBattle || rbBattleBusy || packRipState || fusionAnimState || gameState.pendingCard) return;
+  const packs = (gameState.ascensionPacks || {})[gameState.difficulty];
+  if ((packs && packs.length) || !rbIsHopeless()) return;
+  const hope = rbLastHope(), n = rbSpinsOn(gameState.difficulty);
+  if (!hope) return;
+  const say = hope === "spin" ? `You still have ${n} wheel spin${n === 1 ? "" : "s"}.` : hope === "buy" ? "A Potion can still save your game." : "Sell something, then buy a Potion. It can still save your game.";
+  screen.insertAdjacentHTML("afterbegin", `
+      <div id="rb-hope-banner" class="glass-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;border-color:rgba(255,207,77,0.6);">
+        <div style="min-width:0;line-height:1.35;"><strong style="color:var(--gold);font-family:var(--font-head);">LAST CHANCE</strong><div class="muted">${say}</div></div>
+        <button class="btn btn-gold" style="flex:0 0 auto;min-height:44px;" onclick="${hope === "spin" ? "rbWheel.open()" : "rbShop.open()"}">${hope === "spin" ? "SPIN" : "ITEM SHOP"}</button>
+      </div>`);
+}
+
 function rbCheckBankruptcy() {
   if (gameState !== rbLockSeen) {
     if (window.rbGuard && rbGuard.following) rbLockSeen = gameState; // another tab is playing this game: it decides
     else setTimeout(rbSettleLock, 0);
   }
-  const old = document.getElementById("rb-broke-banner");
-  if (old) old.remove();
-  const end = rbDeadEnd();
+  for (const id of ["rb-broke-banner", "rb-hope-banner"]) { const old = document.getElementById(id); if (old) old.remove(); }
+  const backdrop = document.getElementById("modal-backdrop");
+  if (backdrop && backdrop.classList.contains("open") && document.querySelector("#modal-content .rbw-disc")) return; // the wheel is in view: its prize is shown first, closeModal looks again
+  const end = rbDeadEnd(), screen = document.getElementById("screen");
   if (!end) {
     rbBankruptShown = false;
+    if (screen) rbShowLastHope(screen);
     return;
   }
-  const screen = document.getElementById("screen");
   if (screen) {
     screen.insertAdjacentHTML("afterbegin", `
       <div id="rb-broke-banner" class="glass-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;border-color:rgba(255,90,110,0.6);">
@@ -3403,7 +3521,6 @@ function rbCheckBankruptcy() {
         <button class="btn btn-gold" style="min-height:44px;" onclick="openBankruptcyPrompt()">${end === "over" ? "RESTART" : `GO TO ${end.toUpperCase()}`}</button>
       </div>`);
   }
-  const backdrop = document.getElementById("modal-backdrop");
   const looking = screen && screen.querySelector(".rbm-grid"); // several pulled cards are still on screen: only the banner until they are done
   if (!rbBankruptShown && !looking && !(backdrop && backdrop.classList.contains("open"))) openBankruptcyPrompt();
 }
@@ -3809,7 +3926,7 @@ function retreatFromBattle() {
 
 // ---- Version 1.6: no skipping tiers (owner, 2026-12-19) ----
 // Every climb goes in order, also on a beaten difficulty: the highest open tier is the one after the last tier won in it.
-// The only way to skip is the paid Tier Skip, and only once the difficulty is beaten.
+// The only way to skip is the paid Tier Skip, once it is earned with wins (see RB_SKIP_WINS).
 function rbTopTier(st = gameState) {
   return Math.max(1, Math.min(MAX_TIERS, (Number(st.climbTier) || 0) + 1));
 }
@@ -3878,7 +3995,28 @@ function startBattle(chosenTier = null) {
   rbSafeRender();
 }
 
-const RB_PP_DROP = { half: 0.6, max: 0.35 }; // chance per win; with less the bots run dry and the game takes twice as long (fullsim_tryouts.py)
+const RB_PP_DROP = { half: 0.6, max: 0.35 }; // chance per first win; with less the bots run dry and the game takes twice as long (fullsim_tryouts.py)
+const RB_ITEM_DROP = { always: 7, replay: 0.3 }; // from this tier on every win drops tier - 5 items; below it a replay drops one basic item this often
+const RB_ITEM_NAMES = { potion: "Potion", maxPotion: "Max Potion", revive: "Revive", maxRevive: "Max Revive", ppRefill: "PP Refill", maxPpRefill: "Max PP Refill" };
+
+// The items of one win (owner, 2026-12-23: farming was too easy). first = the next tier of this climb.
+function rbRollItems(tier, first) {
+  const heal = () => { const r = Math.random(); return r < 0.2 ? "maxRevive" : r < 0.45 ? "revive" : r < 0.7 ? "maxPotion" : "potion"; };
+  const pp = (r) => (r < RB_PP_DROP.max ? "maxPpRefill" : "ppRefill"), any = RB_PP_DROP.max + RB_PP_DROP.half;
+  if (tier >= RB_ITEM_DROP.always) { // 2 at Tier 7 up to 5 at Tier 10: one of each kind, the rest mixed as on a first win
+    const got = [heal(), pp(Math.random() * any)];
+    while (got.length < Math.min(tier, MAX_TIERS) - 5) got.push(Math.random() < 1 / (1 + any) ? heal() : pp(Math.random() * any));
+    return got;
+  }
+  if (!first) return Math.random() < RB_ITEM_DROP.replay ? [pickRandom(["potion", "ppRefill", "revive"])] : [];
+  const got = [heal()], r = Math.random(); // PP items come on top, so there are no fewer healing items
+  if (r < any) got.push(pp(r));
+  return got;
+}
+
+function rbItemsText(items) { // "+2 Potion, +1 Revive", "" for none
+  return Object.keys(RB_ITEM_NAMES).map((k) => [items.filter((x) => x === k).length, RB_ITEM_NAMES[k]]).filter(([n]) => n).map(([n, name]) => `<span style="white-space:nowrap;">+${n} ${name}</span>`).join(", ");
+}
 
 function finishBattle(won, retreated = false, deferPresentation = false) {
   const tier = activeBattle ? activeBattle.tier : gameState.currentTier;
@@ -3894,7 +4032,7 @@ function finishBattle(won, retreated = false, deferPresentation = false) {
     isRetreat,
     tier,
     dropped: [],
-    itemLabel: "Potion",
+    items: [],
     cleared: false,
     earned: false,
     nextClimbTier: gameState.climbTier + 1,
@@ -3911,15 +4049,13 @@ function finishBattle(won, retreated = false, deferPresentation = false) {
       gameState.battleCards.push(card);
       outcome.dropped.push(card);
     }
-    const r = Math.random();
-    if (r < 0.2) { gameState.items.maxRevive++; outcome.itemLabel = "Max Revive"; }
-    else if (r < 0.45) { gameState.items.revive++; outcome.itemLabel = "Revive"; }
-    else if (r < 0.7) { gameState.items.maxPotion++; outcome.itemLabel = "Max Potion"; }
-    else gameState.items.potion++;
-    const r2 = Math.random(); // PP items come on top, so there are no fewer healing items
-    const pp = r2 < RB_PP_DROP.max ? ["maxPpRefill", "Max PP Refill"] : r2 < RB_PP_DROP.max + RB_PP_DROP.half ? ["ppRefill", "PP Refill"] : null;
-    if (pp) { gameState.items[pp[0]] = (gameState.items[pp[0]] || 0) + 1; outcome.ppLabel = pp[1]; }
+    outcome.items = rbRollItems(tier, tier === gameState.climbTier + 1); // before this win moves the climb on
+    for (const k of outcome.items) gameState.items[k] = (gameState.items[k] || 0) + 1;
     if (CHECKPOINT_TIERS.includes(tier) && tier > gameState.checkpointTier) gameState.checkpointTier = tier;
+    if (RB_SKIP_WINS[tier + 1] && tier <= gameState.climbTier + 1) { // wins that earn the Tier Skips
+      const w = gameState.tierWins[gameState.difficulty];
+      w[tier] = (w[tier] || 0) + 1;
+    }
     if (tier === gameState.climbTier + 1) gameState.climbTier = tier;
     if (tier >= MAX_TIERS) {
       outcome.cleared = true;
@@ -4179,7 +4315,6 @@ rbVaultTourSoon();
 
 // ---- Resume any unfinished battle immediately on page load ----
 rbRestoreSavedBattle(true);
-
 </script>
 <!-- Pull screen + card face (art layer, Claude). Source: v5-work/pull-screen/pull-fx.js. Art list: v5-work/full/masters.txt + passed.txt -->
 <script id="rb-art-map">
@@ -5238,6 +5373,15 @@ rbRestoreSavedBattle(true);
   const sheet = (p) => (p.id === "p12" ? DIAMOND : STARTER);
   const modeOf = (p) => { const m = (gameState.packOdds || {})[p.id]; return Object.hasOwn(sheet(p), m || "") ? m : "normal"; };
   const rowsOf = (p, mode) => sheet(p)[mode].map(([tier, a, b, pct]) => ({ tier, pct, lo: a === null ? p.minPull : a * p.price, hi: b === null ? p.maxPull : b * p.price }));
+  // Grail Serum (features/grail.js, may be missing): the share of its base chance Grail gains now, taken off the last row, so the sum stays 100%.
+  // For the roll and the odds window only. shapesFor (what cards are worth) must keep the base rates of rowsOf.
+  const serum = () => (window.rbGrail ? rbGrail.share() : 0);
+  function liveRows(p, mode, share) {
+    const rows = rowsOf(p, mode), last = rows[rows.length - 1], add = Math.min(rows[0].pct * share, last.pct);
+    if (add > 0) { rows[0].pct += add; last.pct -= add; }
+    return rows;
+  }
+  const show = (pct) => Number(pct.toFixed(2)); // never 10.350000000000001%
   const limits = (p, mode) => { const r = rowsOf(p, mode); return [r[r.length - 1].lo, r[0].hi]; };
 
   // average share of the price the pack paid back before odds could be picked
@@ -5323,7 +5467,7 @@ rbRestoreSavedBattle(true);
     [Infinity, ["specialIllustrationRare", "hyperRare", "megaHyperRare"], (m) => m.sn >= 2, 1],
   ];
   function rollWithOdds(p, mode) {
-    const rows = rowsOf(p, mode);
+    const rows = liveRows(p, mode, boost);
     let r = Math.random() * 100, row = rows[rows.length - 1];
     for (const x of rows) { if (r < x.pct) { row = x; break; } r -= x.pct; }
     const value = Number((row.lo + (row.hi - row.lo) * spot(shapeOf(shapesFor(p, mode), row))).toFixed(2));
@@ -5338,13 +5482,24 @@ rbRestoreSavedBattle(true);
     return card;
   }
 
-  let buying = false;
+  let buying = false, boost = 0; // boost = the serum's share for the pack being opened
   const baseRoll = rollCardForPack, baseBuy = buyAndOpenCurrentPack, baseShop = renderShopView;
   rollCardForPack = function (price, pool) {
     const p = buying && PACK_TIERS.find((x) => x.price === price);
     return p ? rollWithOdds(p, modeOf(p)) : baseRoll(price, pool);
   };
-  buyAndOpenCurrentPack = function () { buying = true; try { return baseBuy(); } finally { buying = false; } };
+  buyAndOpenCurrentPack = function () { // one call = one pack, also in a multi-open and for the daily free pack
+    const had = gameState.pendingCard;
+    boost = window.rbGrail ? rbGrail.usePack() : 0; // counted first, so that it is in the same save as the card
+    buying = true;
+    try { return baseBuy(); } finally {
+      buying = false;
+      if (boost && (!gameState.pendingCard || gameState.pendingCard === had)) rbGrail.unusePack(); // nothing was opened
+      boost = 0;
+    }
+  };
+  // For grail.js: the pack in front with its odds, and the chance with a given share
+  window.rbOdds = { now() { const p = PACK_TIERS[gameState.selectedPackIdx || 0] || PACK_TIERS[0], mode = modeOf(p); return { pack: p, mode, name: NAMES[mode] }; }, grail: (p, mode, share) => show(liveRows(p, mode, share)[0].pct), rows: (p, mode, share = serum()) => liveRows(p, mode, share) };
 
   function tabs(p, on, call) {
     return `<div class="rbo-tabs" role="group" aria-label="Pack odds">${Object.keys(sheet(p)).map((m) => `<button class="rbo-tab ${m === on ? "on" : ""}" aria-pressed="${m === on}" onclick="${call}(${PACK_TIERS.indexOf(p)},'${m}')">${NAMES[m]}</button>`).join("")}</div>`;
@@ -5370,14 +5525,16 @@ rbRestoreSavedBattle(true);
   openPackOddsModal = function (idx, preview) {
     const p = PACK_TIERS[idx], mode = Object.hasOwn(sheet(p), preview || "") ? preview : modeOf(p), [lo, hi] = limits(p, mode);
     const rule = DIFF_PACK_RULES[gameState.difficulty] || DIFF_PACK_RULES.easy;
+    const share = serum(), base = rowsOf(p, mode);
     openModal(`
-      <div class="rbo-head"><img src="${PACK_SPRITES[p.id]}" alt="" />
+      <div class="rbo-head" data-pack="${idx}" data-mode="${mode}"><img src="${PACK_SPRITES[p.id]}" alt="" />
         <div><div class="muted">${p.name} Pack • ${formatMoney(p.price)}</div><div class="rbo-title">PULL ODDS</div><div class="muted">Max Grade: ${rule.maxGrade}</div></div>
         <button class="btn-mini" onclick="closeModal()" aria-label="Close">✕</button></div>
       ${tabs(p, mode, "rbPreviewPackOdds")}
       ${p.id === "p12" ? `<div class="rbo-row" style="color:#5ff0e2;"><span>Super Super Rare ${formatMoney(SPECIAL_ODDS.iridium.value)}</span><b>1 in ${SPECIAL_ODDS.iridium.odds}</b></div>
       <div class="muted" style="margin:2px 0 9px;">Guaranteed within ${specialTriesLeft("iridium")} more packs. The odds below are for all other pulls.</div>` : ""}
-      ${rowsOf(p, mode).map((r) => `<div class="rbo-row"><span><b style="color:${COLORS[r.tier]};">${r.tier}</b> ${formatMoney(r.lo)}–${formatMoney(r.hi)}</span><b>${r.pct}%</b></div>
+      ${share ? `<div class="rbo-serum">🏆 Grail Serum: +${show(share * 100)}% of the normal Grail chance</div>` : ""}
+      ${liveRows(p, mode, share).map((r, i) => `<div class="rbo-row ${share && !i ? "rbo-up" : ""}"><span><b style="color:${COLORS[r.tier]};">${r.tier}</b> ${formatMoney(r.lo)}–${formatMoney(r.hi)}</span><b>${share && r.pct !== base[i].pct ? `<s aria-label="normally ${base[i].pct}%">${base[i].pct}%</s> ` : ""}${show(r.pct)}%</b></div>
       <div class="odds-bar-track"><div class="odds-bar-fill" style="width:${Math.min(100, Math.max(r.pct, Math.sqrt(r.pct) * 9)).toFixed(1)}%;background:${COLORS[r.tier]};"></div></div>`).join("")}
       <div class="rbo-row rbo-limits"><span>Min Pull <b>${formatMoney(lo)}</b></span><span>Max Pull <b style="color:var(--gold);">${formatMoney(hi)}</b></span></div>
       <button class="btn btn-iridescent" style="width:100%;margin-top:8px;" onclick="rbSetPackOdds(${idx},'${mode}')">APPLY ${NAMES[mode].toUpperCase()}</button>`);
@@ -5393,7 +5550,9 @@ rbRestoreSavedBattle(true);
   .rbo-head > div { flex: 1; }
   .rbo-title { font-family: var(--font-display); font-size: 1.02rem; color: var(--gold); margin: 2px 0; }
   .rbo-row { display: flex; justify-content: space-between; gap: 8px; font-size: 0.84rem; }
-  .rbo-limits { padding-top: 4px; }`;
+  .rbo-limits { padding-top: 4px; }
+  .rbo-serum { margin: 0 0 9px; padding: 7px 10px; border-radius: 10px; border: 1.5px solid var(--gold); background: rgba(255,207,77,0.12); color: var(--gold); font: 700 0.82rem/1.3 var(--font-head); }
+  .rbo-row s { opacity: 0.6; font-weight: 600; } .rbo-up > b { color: var(--gold); }`;
   document.head.appendChild(css);
   if (document.querySelector(".pack-foil-wrap")) renderActiveTab();
 })();
@@ -6000,6 +6159,8 @@ rbRestoreSavedBattle(true);
 //    Card, and that card must be there. A card may only leave by being sold (a sell button, and the money came in), fused (the new card exists) or
 //    turned into a monster (that monster exists). Anything else is a loss: it goes back to its place, unseen, and it is logged.
 // 2. Damage: a monster, card or amount of money with broken data is repaired from the last good save.
+//    So are the counts of serums, wheel spins, tier wins, Rare Serum levels and a running Grail Serum (goods): only what is broken changes.
+//    What was properly spent stays spent, and the levels of a sold monster do not return.
 // 3. Save points: a time-stamped copy whenever a monster or card comes in, and before anything big (switch, new game, import, other device).
 //    They live in the browser's database; the online copy also keeps some in the player's account (rb-web.js). SAVE HISTORY on DIFF goes back to one.
 // A new feature that takes cards or monsters away has to be taught here (exits below), or they come back.
@@ -6041,7 +6202,51 @@ rbRestoreSavedBattle(true);
   const goodCard = (c) => Boolean(plain(c) && word(c.name) && word(c.dexId) && word(c.type) && word(c.finishKey) && num(c.value) && c.value >= 0 && word(c.grade) && plain(c.baseStats) && ["hp", "atk", "def", "spe", "spc"].every((k) => num(c.baseStats[k])) && Array.isArray(c.moves) && c.moves.length);
   const goodMon = (p) => Boolean(plain(p) && word(p.name) && word(p.type) && ["level", "currentHp", "maxHp", "atk", "def", "spe", "spc"].every((k) => num(p[k])) && p.maxHp > 0 && p.level > 0 && Array.isArray(p.moves) && p.moves.length && p.moves.every((m) => plain(m) && word(m.name)) && plain(p.sourceCard));
   const renew = (o, from) => { const uid = o.uid; for (const k of Object.keys(o)) delete o[k]; Object.assign(o, structuredClone(from), { uid }); };
+  // Counts in extra and tierWins. Only a value that can't be right is touched: it gets the number the game read in it, else the one of the last save of
+  // this same game, else nothing. Healthy values stay as they are, also when the last save had more. Gives the names of what was repaired.
+  const amount = (n) => Number.isSafeInteger(n) && n >= 0;
+  function mendGoods(g, readLast) {
+    const done = new Set(), was = (...path) => path.reduce((o, k) => (plain(o) && Object.hasOwn(o, k) ? o[k] : undefined), readLast() || undefined);
+    const read = (v) => { const n = typeof v === "string" && v.trim() === "" ? NaN : typeof v === "number" || typeof v === "string" ? Number(v) : NaN; return Number.isFinite(n) && n < Number.MAX_SAFE_INTEGER ? Math.max(0, Math.floor(n)) : null; };
+    const fixed = (v, old) => read(v) ?? (amount(old) ? old : 0);
+    if (g.extra !== undefined && !plain(g.extra)) { g.extra = structuredClone(plain(was("extra")) || {}); done.add("extra"); }
+    const x = plain(g.extra) || {};
+    const rows = (id) => { // the rows per difficulty of one field; a broken field or row comes from the last save, or goes
+      if (!Object.hasOwn(x, id)) return [];
+      if (!plain(x[id])) { done.add(id); const old = was("extra", id); if (!plain(old)) { delete x[id]; return []; } x[id] = structuredClone(old); }
+      for (const d of Object.keys(x[id])) if (!plain(x[id][d])) { done.add(id); const old = was("extra", id, d); if (plain(old)) x[id][d] = structuredClone(old); else delete x[id][d]; }
+      return Object.entries(x[id]);
+    };
+    for (const [id, keys] of [["serums", ["rare", "grail"]], ["wheel", ["spins", "misses"]]]) for (const [d, row] of rows(id)) for (const k of keys)
+      if (Object.hasOwn(row, k) && !amount(row[k])) { row[k] = fixed(row[k], was("extra", id, d, k)); done.add(id); }
+    const broken = done.size, levels = rows("serumLv"), whole = done.size > broken; let here = null;
+    for (const [d, row] of levels) for (const u of Object.keys(row)) {
+      if (whole) { here = here || new Set([...places(g).out.keys(), ...list(plain(g.guard) && g.guard.miss)]); if (!here.has(u)) { delete row[u]; continue; } } // from the last save: a monster sold since then stays gone
+      if (Number.isInteger(row[u]) && row[u] >= 1 && row[u] <= 15) continue;
+      const old = was("extra", "serumLv", d, u), n = Math.min(15, Number.isInteger(row[u]) ? Math.max(0, row[u]) : amount(old) ? old : 0); done.add("serumLv"); // growth.js never counted anything but whole numbers
+      if (n) row[u] = n; else delete row[u];
+    }
+    // A running Grail Serum (grail.js): { n serums, end, opened packs, seen }. A broken one can't be made longer or stronger: the last save's, or none.
+    const time = (window.rbFx && rbFx.tune && plain(rbFx.tune.grail) && rbFx.tune.grail.time) || 3e5;
+    const goodBoost = (r) => Boolean(plain(r)) && amount(r.n) && r.n > 0 && amount(r.opened) && num(r.end) && num(r.seen) && r.end - r.seen <= time + 1000;
+    for (const [d, r] of rows("grail")) if (!goodBoost(r)) { done.add("grail"); const old = was("extra", "grail", d); if (goodBoost(old)) x.grail[d] = structuredClone(old); else delete x.grail[d]; }
+    if (g.tierWins !== undefined) {
+      if (!plain(g.tierWins)) { g.tierWins = {}; done.add("tierWins"); }
+      for (const d of DIFFICULTIES) {
+        if (!plain(g.tierWins[d])) { g.tierWins[d] = {}; done.add("tierWins"); }
+        for (const t of [3, 6, 9]) if (!amount(g.tierWins[d][t])) { g.tierWins[d][t] = fixed(g.tierWins[d][t], was("tierWins", d, t)); done.add("tierWins"); }
+      }
+    }
+    return [...done];
+  }
+
   function mend(g) {
+    let kept; // the last save, only when it is the same game going on
+    const goods = mendGoods(g, () => { if (kept === undefined) { kept = null; if (g === seen) try { kept = plain(JSON.parse(localStorage.getItem(SAVE_KEY))); } catch (_) {} } return kept; });
+    if (goods.length) {
+      report(g, "goods repaired", goods, true);
+      if (goods.includes("serumLv") || goods.includes("extra")) setTimeout(() => { if (g === gameState && !activeBattle) { saveState(); rbSafeRender(); } }, 0); // growth.js fits the levels again
+    }
     // things in a list that are nothing at all go; a known one that lost only its id gets it back
     for (const [keys, was, shared] of [[MONS, known, ["vault"]], [CARDS, knownCards, []]]) {
       let byRef = null;
@@ -7152,12 +7357,16 @@ rbRestoreSavedBattle(true);
 <script id="rb-fx-growth">// Try-out "Monsters grow" (owner, 2026-12-19): monsters that took part in a won fight get XP and up to 10 bonus levels.
 // Saved: extra.growth.xp = { monster uid: XP }, nothing else. Stats always come from the card plus the bonus level, so they can be put back exactly.
 // The card and its price never change: a monster that turns into a battle card leaves its growth behind.
+// Rare Serum levels (owner, 2026-12-23) are kept here too, because all levels are worked out in fit(). They have no switch: they always count.
+// Saved: extra.serumLv[difficulty] = { monster uid: levels added there, 1 to 15 }. They count only on that difficulty (Vault monsters: the one being played).
+// window.rbSerum is what serum.js (the windows) and gameplay.js (the TO B-CARD warning) use.
 (function rbGrowth() {
   "use strict";
   const ID = "growth";
   const TUNE = {
     maxBonus: 10,            // levels above the card's own level
     maxLevel: 100,           // the game's own limit
+    topLevel: 115,           // with Rare Serums
     need: 80, needStep: 20,  // XP for the 1st bonus level, and how much more each later one takes (1,700 for all 10)
     perFoe: 30,              // XP per foe of the same level, for every monster that took part
     power: 3, mostRatio: 1.5, // x (foe level / own level) ^ power, at most x mostRatio
@@ -7168,7 +7377,9 @@ rbRestoreSavedBattle(true);
   if (activeBattle && !activeBattle.x) activeBattle.x = (gameState.savedBattle && gameState.savedBattle.x) || {};
 
   const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
-  const everyone = () => [gameState, ...Object.values(gameState.runs || {})].flatMap((g) => ["team", "storagePokemon", "vault"].flatMap((k) => (Array.isArray(g[k]) ? g[k] : []))).filter((p) => p && p.uid && plain(p.sourceCard) && plain(p.sourceCard.baseStats));
+  // every monster with the difficulty it is on: [monster, difficulty]
+  const placed = () => [[gameState, gameState.difficulty], ...Object.entries(gameState.runs || {}).map(([d, g]) => [g || {}, d])].flatMap(([g, d]) => ["team", "storagePokemon", "vault"].flatMap((k) => (Array.isArray(g[k]) ? g[k] : [])).map((p) => [p, d])).filter(([p]) => p && p.uid && plain(p.sourceCard) && plain(p.sourceCard.baseStats));
+  const everyone = () => placed().map(([p]) => p);
   const xpOf = (uid) => { const x = rbFx.read(ID).xp, n = plain(x) && Object.hasOwn(x, uid) ? x[uid] : 0; return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; };
   const need = (lv) => TUNE.need + TUNE.needStep * lv; // from bonus lv to lv + 1
   const room = (level) => Math.max(0, Math.min(TUNE.maxBonus, TUNE.maxLevel - level));
@@ -7180,9 +7391,20 @@ rbRestoreSavedBattle(true);
   const full = (cap) => { let s = 0; for (let i = 0; i < cap; i++) s += need(i); return s; };
   const stateOf = (p) => progress(xpOf(p.uid), room(calculatePokemonFromCard(p.sourceCard).level));
 
-  // Gives p its right stats for the switch and its XP. levelUp: the extra HP is added; otherwise the share of HP stays the same.
-  function fit(p, levelUp) {
-    const c = calculatePokemonFromCard(p.sourceCard), bonus = rbFx.on(ID) ? progress(xpOf(p.uid), room(c.level)).bonus : 0, level = c.level + bonus;
+  // ---------- Rare Serum levels ----------
+  const SERUM = "serumLv", MOST = TUNE.topLevel - TUNE.maxLevel;
+  const serumOf = (uid, d = gameState.difficulty) => { const row = rbFx.read(SERUM)[d], n = plain(row) && Object.hasOwn(row, uid) ? row[uid] : 0; return Number.isInteger(n) && n > 0 ? Math.min(MOST, n) : 0; };
+  const serumUids = () => new Set(Object.values(rbFx.read(SERUM)).flatMap((row) => (plain(row) ? Object.keys(row) : [])));
+  function serumKeep(stays) { // drops the levels of monsters that are gone
+    if (![...serumUids()].some((u) => !stays(u))) return;
+    const all = rbFx.edit(SERUM);
+    for (const d of Object.keys(all)) { all[d] = Object.fromEntries(Object.entries(plain(all[d]) ? all[d] : {}).filter(([u]) => stays(u))); if (!Object.keys(all[d]).length) delete all[d]; }
+    if (!Object.keys(all).length) delete gameState.extra[SERUM];
+  }
+
+  // Gives p its right stats for the switch, its XP and its serums. d = the difficulty it is on. levelUp: the extra HP is added; otherwise the share of HP stays the same.
+  function fit(p, levelUp, d) {
+    const c = calculatePokemonFromCard(p.sourceCard), bonus = rbFx.on(ID) ? progress(xpOf(p.uid), room(c.level)).bonus : 0, level = Math.min(TUNE.topLevel, c.level + bonus + serumOf(p.uid, d));
     if (p.level === level || p.level < c.level) return 0; // right already, or not changed by this file
     const stat = (base, hp) => Math.floor(((base + c.iv) * 2 * level) / 100) + (hp ? level + 10 : 5), s = p.sourceCard.baseStats; // same formula as calculatePokemonFromCard
     const maxHp = stat(s.hp, true), old = Math.max(1, p.maxHp), up = level - p.level;
@@ -7194,7 +7416,55 @@ rbRestoreSavedBattle(true);
     Object.assign(p, { level, maxHp, currentHp: hp > 0 ? Math.max(1, Math.min(maxHp, hp)) : hp, atk: stat(s.atk), def: stat(s.def), spe: stat(s.spe), spc: stat(s.spc) });
     return up;
   }
-  const sync = () => everyone().filter((p) => fit(p)).length;
+  function sync() { // a whole game was loaded, or the switch was used
+    const here = new Set([...everyone().map((p) => p.uid), ...["ids", "miss"].flatMap((k) => (plain(gameState.guard) && Array.isArray(gameState.guard[k]) ? gameState.guard[k] : []))]); // guard.js may still bring these back
+    serumKeep((u) => here.has(u));
+    return placed().filter(([p, d]) => fit(p, false, d)).length;
+  }
+
+  // Every save: monsters with serum levels get the level of the difficulty they are on now (switched, or put in or out of the Vault).
+  let leaving = null; // a monster that is turning into a Battle Card
+  function settle() {
+    const uids = serumUids();
+    if (!uids.size) return;
+    const all = placed();
+    if (leaving && !all.some(([p]) => p.uid === leaving)) serumKeep((u) => u !== leaving);
+    for (const [p, d] of all) if (uids.has(p.uid)) fit(p, false, d);
+  }
+  const baseSave = saveState;
+  saveState = function (...a) { try { settle(); } catch (e) { console.warn("Rare Serum levels:", e); } return baseSave.apply(this, a); };
+  const goes = (base) => function (uid, ...a) { leaving = uid; try { return base.call(this, uid, ...a); } finally { leaving = null; } };
+  convertPokemonToBattleCard = goes(convertPokemonToBattleCard);
+  convertVaultedToBattleCard = goes(convertVaultedToBattleCard);
+  const baseRestart = executeBankruptcyRestart;
+  executeBankruptcyRestart = function (...a) { // GAME OVER keeps the Vault and what waits on a locked difficulty, so their serum levels stay as well
+    const was = gameState, old = rbFx.read(SERUM), r = baseRestart.apply(this, a);
+    if (gameState === was || !Object.keys(old).length) return r;
+    const here = new Set(everyone().map((p) => p.uid));
+    gameState.extra[SERUM] = old;
+    serumKeep((u) => here.has(u));
+    if (gameState.extra[SERUM]) { saveState(); rbSafeRender(); }
+    return r;
+  };
+  window.rbSerum = {
+    top: TUNE.topLevel,
+    levels: serumOf,                                                                   // added levels of a uid on one difficulty
+    all: (uid) => DIFFICULTIES.map((d) => [d, serumOf(uid, d)]).filter(([, n]) => n),  // [[difficulty, levels], ...]
+    why(p) { // why a serum can't be used on p, "" when it can
+      const n = serumOf(p.uid);
+      if (p.level - n < TUNE.maxLevel) return n ? `Needs level ${TUNE.maxLevel} without serums` : `Needs level ${TUNE.maxLevel}`;
+      return p.level >= TUNE.topLevel || n >= MOST ? `Highest level (${TUNE.topLevel})` : "";
+    },
+    raise(uid) { // +1 level for a team monster; the caller takes the serum and saves. false: nothing was changed
+      const p = gameState.team.find((x) => x.uid === uid), d = gameState.difficulty, n = serumOf(uid);
+      if (!p || activeBattle || rbBattleBusy || rbSerum.why(p)) return false;
+      const all = rbFx.edit(SERUM);
+      all[d] = { ...(plain(all[d]) ? all[d] : {}), [uid]: n + 1 };
+      if (fit(p, true, d) > 0) return true;
+      if (n) all[d][uid] = n; else delete all[d][uid];
+      return false;
+    },
+  };
 
   // ---------- XP ----------
   const baseMove = executeMove;
@@ -8279,6 +8549,624 @@ rbRestoreSavedBattle(true);
   document.head.appendChild(css);
 })();
 </script>
+<script id="rb-fx-shop">// Item shop (owner, 2026-12-23): buy potions, revives, PP, Rare Serums and wheel spins with the bank of the game.
+// Helpers for wheel.js and the serums. They are for the difficulty being played, also work when this shop is switched off,
+// and only change gameState: call saveState() after them, so that everything of one action lands in one save.
+//   rbShopPrice(id)        price now; id = potion, ppRefill, maxPpRefill, maxPotion, revive, maxRevive, rareSerum, spin (else 0)
+//   rbItemCount(id)        rbAddItem(id, n)      normal items, in gameState.items
+//   rbSerumCount(kind)     rbAddSerum(kind, n)   kind = "rare" or "grail", in extra.serums[difficulty] = { rare, grail }
+//   rbSpinCount()          rbAddSpins(n)         in extra.wheel[difficulty] = { spins, misses }; misses is never touched here
+//   n may be negative (use one up); a count never goes below 0. The add functions return the new count.
+//   rbShop.open()          opens the shop window
+// Not for sale until it works: Rare Serums need window.rbUseRareSerum (a function), spins need a try-out with the id "wheel" that is on.
+(function rbItemShop() {
+  "use strict";
+  const ID = "shop";
+  const TUNE = {
+    price: { potion: 0.15, ppRefill: 0.2, maxPpRefill: 0.35, maxPotion: 0.4, revive: 0.55, maxRevive: 0.85, rareSerum: 10, spin: 0.5 }, // x rbFx.unit()
+    many: 5,    // the other choice next to 1
+    ask: 0.5,   // ask first when more than this share of the bank would go
+    pause: 450, // ms in which a second tap does nothing
+  };
+  (rbFx.tune = rbFx.tune || {})[ID] = TUNE;
+  rbFx.define({ id: ID, name: "Item shop", about: "Buy items with your bank." });
+
+  const WARES = [["potion", "Potion", "+35 HP", "🧪"], ["ppRefill", "PP Refill", "Half PP", "🔹"], ["maxPpRefill", "Max PP Refill", "Full PP", "🔷"], ["maxPotion", "Max Potion", "Full HP", "💧"],
+    ["revive", "Revive", "Wakes up with half HP", "💛"], ["maxRevive", "Max Revive", "Wakes up with full HP", "💖"], ["rareSerum", "Rare Serum", "+1 level, from level 100", "🧬"], ["spin", "Wheel Spin", "One spin of the prize wheel", "🎡"]];
+  const plain = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+  const whole = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0); // saved numbers may be damaged
+  const plus = (have, n) => whole(whole(have) + (Math.trunc(Number(n)) || 0));
+  const cents = (v) => Number(v.toFixed(2));
+  const wheelOn = () => rbFx.on("wheel");
+  const sold = (id) => (id === "rareSerum" ? typeof window.rbUseRareSerum === "function" : id === "spin" ? wheelOn() : true);
+
+  // ---------- what the player owns ----------
+  const box = (field) => plain(rbFx.read(field)[gameState.difficulty]);
+  const change = (field, key, n) => { const all = rbFx.edit(field), d = gameState.difficulty; all[d] = { ...plain(all[d]) }; return (all[d][key] = plus(all[d][key], n)); };
+  window.rbItemCount = (id) => whole(plain(gameState.items)[id]);
+  window.rbAddItem = (id, n) => { gameState.items = plain(gameState.items); return (gameState.items[id] = plus(rbItemCount(id), n)); };
+  window.rbSerumCount = (kind) => whole(box("serums")[kind]);
+  window.rbAddSerum = (kind, n) => change("serums", kind, n);
+  window.rbSpinCount = () => whole(box("wheel").spins);
+  window.rbAddSpins = (n) => change("wheel", "spins", n);
+  window.rbShopPrice = (id) => cents((Object.hasOwn(TUNE.price, id) ? TUNE.price[id] : 0) * rbFx.unit());
+  const owned = (id) => (id === "rareSerum" ? rbSerumCount("rare") : id === "spin" ? rbSpinCount() : rbItemCount(id));
+  const add = (id, n) => (id === "rareSerum" ? rbAddSerum("rare", n) : id === "spin" ? rbAddSpins(n) : rbAddItem(id, n));
+
+  // ---------- buying ----------
+  let qty = 1, last = -1e9, said = "";
+  const now = () => performance.now(), tooSoon = () => now() - last < TUNE.pause;
+  const ware = (id) => WARES.find((w) => w[0] === id && sold(id));
+  const cost = (id) => cents(rbShopPrice(id) * qty);
+  const canPay = (c) => gameState.bank + 1e-9 >= c;
+  const cheapest = () => Math.min(...PACK_TIERS.map((p) => p.price));
+  const inFight = () => Boolean(activeBattle || rbBattleBusy);
+  const mustAsk = (id, c) => id === "rareSerum" || c > gameState.bank * TUNE.ask || gameState.bank - c < cheapest() - 1e-9;
+  // Would this purchase end the game? Asked of the real rule, with money and items as they would be; everything is put back.
+  function endsGame(id, c) {
+    if (rbDeadEnd()) return false; // stuck already
+    const g = gameState;
+    try { gameState = { ...g, items: { ...plain(g.items) }, extra: structuredClone(plain(g.extra)), bank: cents(g.bank - c) }; add(id, qty); return rbDeadEnd() === "over"; }
+    finally { gameState = g; }
+  }
+  function ready(id) {
+    if (!rbFx.on(ID) || !ware(id) || tooSoon() || rbBlockIfInBattle("buy items")) return false;
+    if (canPay(cost(id))) return true;
+    showToast("Not enough money!", "err");
+    return false;
+  }
+  function buy(id, sure = false) {
+    if (!ready(id)) return false;
+    const c = cost(id);
+    last = now();
+    if (!sure && mustAsk(id, c)) { ask(id, c); return false; }
+    gameState.bank = cents(gameState.bank - c);
+    const have = add(id, qty);
+    saveState(); // money and items in one save
+    said = `Bought ${qty} × ${ware(id)[1]}. You have ${have}.`;
+    playSfx("coin"); updateHUD(); rbSafeRender(); draw(id);
+    return true;
+  }
+
+  // ---------- screens ----------
+  const sheet = () => document.getElementById("modal-content");
+  const head = (t, x) => `<div class="rbf-head"><div class="section-title" style="margin:0;">${t}</div><button class="btn-mini rbf-x" onclick="${x}" aria-label="Close">✕</button></div>`;
+  function ask(id, c) {
+    const w = ware(id), left = cents(gameState.bank - c), over = endsGame(id, c);
+    playSfx("click");
+    openModal(`<div class="rbsh-ask"><div class="rbsh-big" aria-hidden="true">${w[3]}</div><div class="section-title" style="justify-content:center;">BUY ${qty} × ${w[1].toUpperCase()}?</div>
+      <div class="rbsh-sum"><span>Price</span><b>${formatMoney(c)}</b><span>Bank after</span><b>${formatMoney(left)}</b></div>
+      ${id === "rareSerum" ? `<div class="muted">Works on ${gameState.difficulty.toUpperCase()} only.</div>` : ""}
+      ${over ? `<div class="rbsh-warn" role="alert">This ends your game: no money for a pack and no monster that can win.</div>` : left < cheapest() ? `<div class="rbsh-warn">Not enough left for a pack.</div>` : ""}
+      <div class="rbsh-two"><button class="btn" onclick="rbShop.back()">CANCEL</button><button class="btn btn-gold" onclick="rbShop.buy('${id}',true)">BUY</button></div></div>`);
+  }
+  function row([id, name, what, icon]) {
+    const c = cost(id), n = owned(id), here = id === "rareSerum" || id === "spin" ? ` • ${gameState.difficulty.toUpperCase()} only` : "";
+    return `<div class="rbsh-row"><span class="rbsh-ico" aria-hidden="true">${icon}</span><div class="rbsh-txt"><b>${name}</b><small>${what}${here}</small><small>You have <i>${n}</i></small></div>
+      <button class="btn btn-gold" data-ware="${id}" ${inFight() || !canPay(c) ? "disabled" : ""} onclick="rbShop.buy('${id}')" aria-label="Buy ${qty} ${name} for ${formatMoney(c)}, you have ${n}"><small>BUY ${qty}</small><span>${formatMoney(c)}</span></button></div>`;
+  }
+  function draw(focus) {
+    const box = sheet(), top = focus ? box.scrollTop : 0;
+    openModal(`${head("ITEM SHOP", "closeModal()")}
+      <div class="rbsh-bar"><div class="rbsh-bank"><small>BANK</small><b>${formatMoney(gameState.bank)}</b></div><div class="rbsh-qty" role="group" aria-label="How many">${[1, TUNE.many].map((n) => `<button aria-pressed="${n === qty}" onclick="rbShop.qty(${n})" aria-label="Buy ${n} at a time">×${n}</button>`).join("")}</div></div>
+      <div class="rbsh-said" role="status">${inFight() ? "Finish your battle first." : said}</div>
+      <div class="rbsh-list">${WARES.filter((w) => sold(w[0])).map(row).join("")}
+      ${wheelOn() || (window.rbGrail && rbFx.on("grail") && rbSerumCount("grail")) ? `<div class="rbsh-row"><span class="rbsh-ico" aria-hidden="true">🏆</span><div class="rbsh-txt"><b>Grail Serum</b><small>Not for sale: win it on the wheel</small><small>You have <i>${rbSerumCount("grail")}</i></small></div>${window.rbGrail ? rbGrail.button() : ""}</div>` : ""}</div>`);
+    box.scrollTop = top;
+    const b = focus && (box.querySelector(`[data-ware="${focus}"]:not(:disabled)`) || box.querySelector(".rbf-x"));
+    if (b) b.focus({ preventScroll: true });
+  }
+  function open() {
+    if (!rbFx.on(ID) || packRipState || fusionAnimState) return;
+    qty = 1; said = "";
+    playSfx("click"); draw();
+  }
+  window.rbShop = {
+    open, buy,
+    qty(n) { if (!rbFx.on(ID)) return; qty = n === TUNE.many ? n : 1; said = ""; playSfx("click"); draw(); const b = sheet().querySelector('.rbsh-qty [aria-pressed="true"]'); if (b) b.focus({ preventScroll: true }); },
+    back() { said = ""; playSfx("click"); draw(); },
+  };
+  rbFx.hub(ID, "Item shop", "🧪", open, null, 10);
+
+  // PACKS page: the button sits in the DAILY row when there is one (short phones have no room for one more row), else in a row of its own.
+  const baseShop = renderShopView;
+  renderShopView = function (...a) {
+    const html = baseShop.apply(this, a);
+    if (!rbFx.on(ID) || packRipState || html.includes("rbm-grid")) return html;
+    const b = (wide) => `<button class="rbsh-open${wide}" onclick="rbShop.open()" aria-label="Item shop"><span aria-hidden="true">🧪</span><b>${wide ? "ITEM SHOP" : "ITEMS"}</b></button>`;
+    const at = html.indexOf('class="rbd-open"'), end = at < 0 ? -1 : html.indexOf("</button>", at);
+    return end < 0 ? `<div class="rbsh-line">${b(" wide")}</div>${html}` : html.slice(0, end + 9) + b("") + html.slice(end + 9);
+  };
+
+  const css = document.createElement("style");
+  css.textContent = `
+  .rbsh-line { display: flex; margin-bottom: 6px; }
+  .rbsh-open { flex: 0 0 auto; min-height: 44px; min-width: 44px; padding: 0 12px; display: flex; align-items: center; justify-content: center; gap: 5px; border-radius: 14px; border: 1.5px solid rgba(46,229,157,0.6); background: linear-gradient(180deg, rgba(16,86,66,0.96), rgba(8,26,26,0.97)); color: #fff; font: 800 0.86rem var(--font-head); cursor: pointer; }
+  .rbsh-open.wide { flex: 1; } .rbsh-open b { font: inherit; }
+  .rbsh-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .rbsh-bank small { display: block; font: 700 0.7rem var(--font-head); color: #b9c8e4; } .rbsh-bank b { font: 800 1.05rem var(--font-head); color: var(--gold); }
+  .rbsh-qty { display: flex; border-radius: 14px; border: 1.5px solid rgba(120,190,255,0.45); overflow: hidden; } .rbsh-qty button { width: 60px; min-height: 44px; border: 0; background: rgba(12,20,42,0.97); color: #cfdcf5; font: 800 0.95rem var(--font-head); cursor: pointer; } .rbsh-qty [aria-pressed="true"] { background: #1c7fb0; color: #fff; }
+  .rbsh-said { min-height: 1.3em; margin: 7px 0; text-align: center; font: 700 0.8rem/1.3 var(--font-head); color: var(--emerald); }
+  .rbsh-list { display: grid; gap: 7px; }
+  .rbsh-row { display: flex; align-items: center; gap: 9px; min-height: 62px; padding: 6px 8px; border-radius: 12px; border: 1.5px solid rgba(120,190,255,0.35); background: rgba(16,26,52,0.95); color: #fff; }
+  .rbsh-ico { flex: 0 0 28px; font-size: 1.4rem; text-align: center; }
+  .rbsh-txt { flex: 1; min-width: 0; } .rbsh-txt b { display: block; font: 700 0.92rem var(--font-head); } .rbsh-txt small { display: block; color: #b9c8e4; font-size: 0.75rem; line-height: 1.3; } .rbsh-txt i { font: 800 0.82rem var(--font-head); color: var(--emerald); }
+  #app-shell .rbsh-row .btn { flex: 0 0 108px; min-height: 48px; margin: 0; padding: 4px 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; letter-spacing: 0; font: 800 0.86rem/1.15 var(--font-head); color: #101528; } .rbsh-row .btn small { font: 800 0.68rem var(--font-head); }
+  .rbsh-ask { text-align: center; } .rbsh-big { font-size: 2.4rem; line-height: 1.2; }
+  .rbsh-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin: 10px 0; font: 700 0.95rem var(--font-head); } .rbsh-sum span { text-align: right; color: #b9c8e4; } .rbsh-sum b { text-align: left; color: var(--gold); }
+  .rbsh-warn { margin: 8px 0; color: #ff8d9b; font: 700 0.88rem/1.35 var(--font-head); }
+  .rbsh-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; } .rbsh-two .btn { min-height: 48px; }
+  .rbsh-open:focus-visible, .rbsh-qty button:focus-visible, .rbsh-row .btn:focus-visible, .rbsh-two .btn:focus-visible { outline: 3px solid #fff; outline-offset: -2px; }
+  @media (max-width: 380px) { .rbsh-open:not(.wide) { padding: 0 8px; } .rbsh-open:not(.wide) ~ .btn { padding: 0 10px !important; } .rbd-open:has(+ .rbsh-open) { padding: 0 9px; gap: 6px; } }`;
+  document.head.appendChild(css);
+  if (gameState.activeTab === "shop" && !packRipState) renderActiveTab();
+})();
+</script>
+<script id="rb-fx-wheel">// Prize wheel (owner, 2026-12-23): every spin wins money, an item or a serum, and may also give one free spin.
+// Needs shop.js before it (prices and counts); works also when the shop is switched off. Goes in right after rb-fx-shop.
+// Saved per difficulty in extra.wheel[difficulty] = { spins, misses }; misses = spins since the last free one.
+// The prize is decided, paid and saved BEFORE the wheel turns. The turning is only a show: `live` keeps the old numbers on screen until it ends.
+//   rbWheel.open()  opens the window      rbWheel.spin(sure)  spins, or ends a running show      rbWheel.odds()  the true odds
+//   pure, for tests: rbWheel.roll(r) prize number for r in 0..1, rbWheel.chance(misses) in %, rbWheel.at(angle) prize number under the pointer
+(function rbPrizeWheel() {
+  "use strict";
+  if (typeof window.rbShopPrice !== "function") return; // no shop.js in this build: no wheel
+  const ID = "wheel";
+  const TUNE = {
+    // [kind, weight in tenths of a percent, share of the spin price]; kind "money", an item key, "rare" or "grail"
+    prizes: [["money", 200, 0.25], ["money", 170, 0.5], ["money", 140, 0.75], ["money", 110, 0.9], ["money", 90, 1.25], ["potion", 70], ["ppRefill", 60], ["revive", 45], ["maxPotion", 35], ["maxPpRefill", 28], ["maxRevive", 22], ["rare", 20], ["grail", 10]],
+    free: 5, climb: 3, // % chance of a free spin, and how much it grows with each spin without one
+    ask: 0.5,          // ask first when more than this share of the bank would go
+    time: 3000,        // ms the wheel turns
+    pause: 450,        // ms in which a second tap does nothing
+  };
+  (rbFx.tune = rbFx.tune || {})[ID] = TUNE;
+  rbFx.define({ id: ID, name: "Prize wheel", about: "Spin for money, items and serums.", onToggle: () => { if (live) settle(); } });
+
+  const LOOK = { potion: ["Potion", "🧪", "#a3264f"], ppRefill: ["PP Refill", "🔹", "#1d5fa8"], revive: ["Revive", "💛", "#94510c"], maxPotion: ["Max Potion", "💧", "#a3264f"], maxPpRefill: ["Max PP Refill", "🔷", "#1d5fa8"], maxRevive: ["Max Revive", "💖", "#94510c"], rare: ["Rare Serum", "🧬", "#6d2fc0"], grail: ["Grail Serum", "🏆", "#ffd45e"] };
+  const RING = [0, 5, 3, 7, 1, 9, 11, 2, 6, 10, 4, 8, 12]; // prize numbers clockwise, money between the items
+  const P = TUNE.prizes, N = RING.length, STEP = 360 / N, TOTAL = P.reduce((t, p) => t + p[1], 0);
+  const plain = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
+  const whole = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0);
+  const cents = (v) => Number(v.toFixed(2)), short = (v) => formatMoney(v).replace(/\.00$/, "");
+  const price = () => rbShopPrice("spin"), money = (i) => cents(price() * P[i][2]);
+  const serum = (kind) => kind === "rare" || kind === "grail";
+  const nameOf = (i) => (P[i][0] === "money" ? short(money(i)) : LOOK[P[i][0]][0]), icon = (i) => (P[i][0] === "money" ? (P[i][2] < 0.9 ? "💵" : "💰") : LOOK[P[i][0]][1]);
+
+  // ---------- the rules ----------
+  function roll(r) { let left = r * TOTAL; for (let i = 0; i < P.length; i++) { left -= P[i][1]; if (left < 0) return i; } return 0; }
+  const chance = (misses) => Math.min(100, TUNE.free + TUNE.climb * whole(misses));
+  const missed = () => whole(plain(rbFx.read(ID)[gameState.difficulty]).misses);
+  function award(i) { // gives the count the player has afterwards
+    const kind = P[i][0];
+    if (kind === "money") { rbFx.pay(money(i)); return 0; }
+    return serum(kind) ? rbAddSerum(kind, 1) : rbAddItem(kind, 1);
+  }
+
+  let live = null, angle = 0, last = -1e9, won = null;
+  const now = () => performance.now(), tooSoon = () => now() - last < TUNE.pause;
+  const cheapest = () => Math.min(...PACK_TIERS.map((p) => p.price)), canPay = () => gameState.bank + 1e-9 >= price();
+  const inFight = () => Boolean(activeBattle || rbBattleBusy), busy = () => Boolean(packRipState || fusionAnimState);
+  const calm = () => Boolean(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const sfx = (name, arg, plan) => { if (window.rbSettings && rbSettings.sound) rbSettings.sound(name, arg); else if (plan) playSfx(plan); };
+
+  function spin(sure = false) {
+    if (live) { if (!tooSoon()) settle(); return false; }
+    if (!rbFx.on(ID) || busy() || tooSoon() || rbBlockIfInBattle("spin the wheel")) return false;
+    const buy = rbSpinCount() < 1, c = price();
+    if (buy && !canPay()) { showToast("Not enough money!", "err"); return false; }
+    last = now();
+    if (buy && !sure && (c > gameState.bank * TUNE.ask || gameState.bank - c < cheapest() - 1e-9)) { ask(c); return false; }
+    // One step: price or spin, prize, free spin, save.
+    const d = gameState.difficulty, m = missed(), i = roll(Math.random()), free = Math.random() * 100 < chance(m);
+    if (buy) gameState.bank = cents(gameState.bank - c); else rbAddSpins(-1);
+    const show = { g: gameState, d, bank: gameState.bank, spins: rbSpinCount(), misses: m };
+    const have = award(i);
+    if (free) rbAddSpins(1);
+    const all = rbFx.edit(ID); all[d] = { ...plain(all[d]), spins: rbSpinCount(), misses: free ? 0 : m + 1 };
+    saveState();
+    won = null;
+    turn({ ...show, i, free, have, name: nameOf(i) });
+    return true;
+  }
+
+  // ---------- the show ----------
+  const el = (c) => document.querySelector(`#modal-content .rbw-${c}`), isOpen = () => Boolean(el("disc")) && document.getElementById("modal-backdrop").classList.contains("open");
+  const at = (a) => RING[Math.round((((-a % 360) + 360) % 360) / STEP) % N];
+  function turn(s) {
+    const goal = -RING.indexOf(s.i) * STEP + (Math.random() - 0.5) * 0.7 * STEP; // somewhere inside the slice, never near its edge
+    live = { ...s, from: angle, to: angle + 1800 + ((((goal - angle) % 360) + 360) % 360), t0: now() };
+    if (calm() || !isOpen()) return settle();
+    playSfx("click"); updateHUD(); paint();
+    const mine = live; let peg = Math.floor(angle / STEP), beep = 0;
+    mine.timer = setTimeout(() => { if (live === mine) settle(); }, TUNE.time + 400); // a page in the background draws no frames
+    const frame = () => {
+      if (live !== mine) return;
+      const disc = el("disc"), t = (now() - mine.t0) / TUNE.time;
+      if (!disc || t >= 1) return settle();
+      const a = mine.from + (mine.to - mine.from) * (1 - (1 - Math.max(0, t)) ** 3), p = Math.floor(a / STEP);
+      disc.style.transform = `rotate(${a}deg)`;
+      if (p !== peg && now() - beep > 45) { beep = now(); sfx("tick", 2); }
+      peg = p;
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+  function settle() { // the real numbers appear; nothing is paid here
+    const s = live; if (!s) return;
+    live = null; clearTimeout(s.timer); angle = s.to % 360; last = now();
+    if (s.g !== gameState || s.d !== gameState.difficulty) return updateHUD(); // another game took over meanwhile
+    won = s;
+    const kind = P[s.i][0];
+    if (kind === "grail") playSfx("grail"); else if (kind === "rare") playSfx("victory"); else if (kind === "money") sfx("coins", 2 + s.i, "coin"); else playSfx("heal");
+    updateHUD(); rbSafeRender();
+    if (isOpen()) paint();
+  }
+  const baseHud = updateHUD, baseClose = closeModal, baseOpen = openModal;
+  updateHUD = function () { baseHud(); if (live && live.g === gameState && live.d === gameState.difficulty) document.getElementById("hud-bank").textContent = formatMoney(live.bank); };
+  closeModal = function (...a) { if (live && live.g === gameState && isOpen()) return settle(); return baseClose.apply(this, a); }; // closing during the show: first see the prize
+  openModal = function (...a) { // the spin row of the shop gets a way to the wheel
+    const r = baseOpen.apply(this, a), b = rbFx.on(ID) && document.querySelector('#modal-content .rbsh-row [data-ware="spin"]');
+    if (b) { b.parentElement.classList.add("rbw-row"); b.insertAdjacentHTML("afterend", `<button class="btn rbw-go" onclick="rbWheel.open()">🎡 GO TO THE WHEEL</button>`); }
+    return r;
+  };
+
+  // ---------- windows ----------
+  const head = (t, x, l = "Close") => `<div class="rbf-head"><div class="section-title" style="margin:0;">${t}</div><button class="btn-mini rbf-x" onclick="${x}" aria-label="${l}">✕</button></div>`;
+  const note = () => `Serums only work on the difficulty where you won them. You are on ${gameState.difficulty.toUpperCase()}.`;
+  function disc() {
+    const xy = (deg, r) => { const a = ((deg - 90) * Math.PI) / 180; return `${(160 + r * Math.cos(a)).toFixed(2)} ${(160 + r * Math.sin(a)).toFixed(2)}`; };
+    const slices = RING.map((i, k) => {
+      const kind = P[i][0], mid = k * STEP, gold = kind === "grail", fill = kind === "money" ? (i % 2 ? "#0b6b50" : "#11543f") : LOOK[kind][2];
+      const w = nameOf(i).toUpperCase().split(" "), lines = w.length > 1 ? [w.slice(0, -1).join(" "), w[w.length - 1]] : w;
+      const words = lines.map((x, n) => `<text y="${(lines.length > 1 ? -124 : -118) + n * 13.5}" font-size="${kind === "money" ? 15 : 12.5}">${x}</text>`).join("");
+      return `<path data-slice="${i}" d="M160 160L${xy(mid - STEP / 2, 150)}A150 150 0 0 1 ${xy(mid + STEP / 2, 150)}Z" fill="${fill}" stroke="#ffe7a3" stroke-width="1.5"/><g transform="translate(160 160) rotate(${mid})" fill="${gold ? "#2a1a00" : "#fff"}">${words}<text y="-80" font-size="22">${icon(i)}</text></g>`;
+    }).join("");
+    const pegs = RING.map((_, k) => { const [x, y] = xy((k + 0.5) * STEP, 154).split(" "); return `<circle cx="${x}" cy="${y}" r="3" fill="#fff6d8"/>`; }).join("");
+    return `<svg class="rbw-disc" viewBox="0 0 320 320" aria-hidden="true" style="transform:rotate(${angle}deg)"><circle cx="160" cy="160" r="155" fill="#1a1230" stroke="#d99a1e" stroke-width="9"/>${slices}${pegs}</svg>`;
+  }
+  function draw() {
+    openModal(`${head("PRIZE WHEEL", "closeModal()")}
+      <div class="rbw-bar"><div><small>BANK</small><b class="rbw-bank"></b></div><div><small>SPINS</small><b class="rbw-spins"></b></div><div><small>FREE SPIN CHANCE</small><b class="rbw-chance"></b></div></div>
+      <div class="rbw-box" onclick="rbWheel.skip()"><div class="rbw-turn">${disc()}</div><i class="rbw-pin" aria-hidden="true"></i><i class="rbw-hub" aria-hidden="true">★</i></div>
+      <div class="rbw-said" role="status"></div>
+      <button class="btn btn-gold rbw-spin" onclick="rbWheel.spin()"></button>
+      <div class="rbw-foot"><button class="btn" onclick="rbWheel.odds()">ODDS</button>${rbFx.on("shop") && window.rbShop ? `<button class="btn" onclick="rbWheel.shop()">ITEM SHOP</button>` : ""}</div>
+      <div class="rbw-note">${note()}</div>`);
+    paint();
+  }
+  function paint() {
+    const s = live || { bank: gameState.bank, spins: rbSpinCount(), misses: missed() }, b = el("spin"), said = el("said");
+    el("bank").textContent = formatMoney(s.bank); el("spins").textContent = s.spins; el("chance").textContent = `${chance(s.misses)}%`;
+    b.innerHTML = live ? "TAP TO SKIP" : `<span>SPIN</span><small>${s.spins ? `You have ${s.spins}` : formatMoney(price())}</small>`;
+    b.disabled = !live && (inFight() || (!s.spins && !canPay()));
+    for (const x of document.querySelectorAll("#modal-content .rbw-foot .btn")) x.disabled = Boolean(live);
+    el("box").classList.toggle("won", !live && Boolean(won));
+    if (!live) { el("disc").style.transform = `rotate(${angle}deg)`; for (const p of el("disc").querySelectorAll("path")) p.classList.toggle("hit", Boolean(won) && Number(p.dataset.slice) === won.i); }
+    said.classList.toggle("won", !live && Boolean(won));
+    said.innerHTML = inFight() ? "Finish your battle first." : live ? "Good luck!" : !won ? "Every spin wins a prize."
+      : `<b>${icon(won.i)} You won ${won.name}!</b><span>${won.free ? `<i>+1 FREE SPIN</i>` : ""}${won.have ? `You now have ${won.have}.` : ""}</span>`;
+  }
+  function ask(c) {
+    const left = cents(gameState.bank - c), g = gameState; let over = false;
+    if (!rbDeadEnd()) try { gameState = { ...g, bank: left }; over = rbDeadEnd() === "over"; } finally { gameState = g; }
+    playSfx("click");
+    openModal(`<div class="rbw-ask"><div style="font-size:2.4rem;line-height:1.2;" aria-hidden="true">🎡</div><div class="section-title" style="justify-content:center;">BUY A SPIN?</div>
+      <div class="rbw-sum"><span>Price</span><b>${formatMoney(c)}</b><span>Bank after</span><b>${formatMoney(left)}</b></div>
+      ${over ? `<div class="rbw-warn" role="alert">Without a good prize this ends your game: no money for a pack and no monster that can win.</div>` : left < cheapest() - 1e-9 ? `<div class="rbw-warn">Not enough left for a pack.</div>` : ""}
+      <div class="rbw-foot"><button class="btn" onclick="rbWheel.back()">CANCEL</button><button class="btn btn-gold" onclick="rbWheel.sure()">SPIN</button></div></div>`);
+  }
+  function odds() {
+    if (!rbFx.on(ID) || live) return;
+    playSfx("click");
+    openModal(`${head("WHEEL ODDS", "rbWheel.back()", "Back")}
+      <div class="rbw-odds">${P.map((p, i) => `<div><span aria-hidden="true">${icon(i)}</span><b>${nameOf(i)}</b><i>${(p[1] * 100) / TOTAL}%</i></div>`).join("")}</div>
+      <div class="rbw-more"><b>Free spin: ${chance(missed())}% on your next spin.</b> It starts at ${TUNE.free}% and goes up ${TUNE.climb}% after each spin without one. You keep your prize too.</div>
+      <div class="rbw-note">The slices are drawn the same size; these are the real odds. ${note()}</div>
+      <button class="btn rbw-back" onclick="rbWheel.back()">BACK TO THE WHEEL</button>`);
+  }
+  function open() {
+    if (!rbFx.on(ID) || busy() || live) return;
+    won = null; playSfx("click"); draw();
+  }
+  const back = () => { if (rbFx.on(ID) && !live) { playSfx("click"); draw(); } };
+  window.rbWheel = {
+    open, spin, odds, back, roll, chance, at,
+    skip() { if (live && !tooSoon()) settle(); },
+    sure() { if (live || tooSoon() || !rbFx.on(ID)) return; draw(); spin(true); const b = el("spin"); if (b) b.focus({ preventScroll: true }); },
+    shop() { if (!live && window.rbShop) rbShop.open(); },
+  };
+  rbFx.hub(ID, "Prize wheel", "🎡", open, () => rbSpinCount() > 0, 11);
+
+  const css = document.createElement("style");
+  css.textContent = `
+  .rbsh-row.rbw-row { flex-wrap: wrap; } #app-shell .rbsh-row .rbw-go { flex: 1 0 100%; min-height: 44px; flex-direction: row; color: #fff; }
+  .rbw-bar { display: grid; grid-template-columns: 1.3fr 0.7fr 1.3fr; gap: 6px; text-align: center; } .rbw-bar small { display: block; font: 700 0.68rem var(--font-head); color: #b9c8e4; } .rbw-bar b { font: 800 1rem var(--font-head); color: #fff; } .rbw-bar .rbw-bank { color: var(--gold); } .rbw-bar .rbw-chance { color: var(--emerald); }
+  .rbw-box { position: relative; width: min(292px, 100%, max(210px, calc(88vh - 314px))); aspect-ratio: 1; margin: 12px auto 6px; } .rbw-turn { height: 100%; border-radius: 50%; overflow: hidden; overflow: clip; box-shadow: 0 6px 26px rgba(0,0,0,0.6), 0 0 20px rgba(255,190,70,0.25); } /* the turning corners must not make the window scroll sideways */ .rbw-disc { display: block; width: 100%; height: 100%; will-change: transform; }
+  .rbw-disc text { font-family: var(--font-head); font-weight: 800; text-anchor: middle; }
+  .rbw-box.won path:not(.hit) { filter: brightness(0.55); } .rbw-box path.hit { stroke: #fff; stroke-width: 4; }
+  .rbw-pin { position: absolute; left: 50%; top: -9px; width: 26px; height: 28px; margin-left: -13px; background: linear-gradient(180deg, #fff, #ff5a6e 45%, #b3122c); clip-path: polygon(0 0, 100% 0, 50% 100%); }
+  .rbw-hub { position: absolute; left: 50%; top: 50%; width: 17%; aspect-ratio: 1; transform: translate(-50%, -50%); display: grid; place-items: center; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff3c4, #f0b03a 55%, #9a5f08); color: #4a2c00; font: 800 1.3rem var(--font-head); box-shadow: 0 2px 8px rgba(0,0,0,0.6); }
+  .rbw-said { min-height: 46px; display: flex; flex-direction: column; justify-content: center; text-align: center; font: 700 0.85rem/1.35 var(--font-head); color: #cfdcf5; } .rbw-said b { font-size: 1.12rem; color: var(--gold); } .rbw-said i { margin-right: 8px; padding: 1px 9px; border-radius: 99px; background: var(--emerald); color: #04261a; font-style: normal; font-weight: 800; }
+  .rbw-said.won { animation: rbwPop 0.35s ease-out; } @keyframes rbwPop { from { transform: scale(0.8); opacity: 0; } to { transform: none; opacity: 1; } }
+  #app-shell .rbw-spin { width: 100%; min-height: 52px; display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 10px; font: 800 1.05rem var(--font-head); color: #101528; } .rbw-spin small { font: 800 0.86rem var(--font-head); }
+  .rbw-foot { display: flex; gap: 8px; margin-top: 8px; } #app-shell .rbw-foot .btn { flex: 1; min-height: 44px; }
+  .rbw-note { margin-top: 8px; text-align: center; font-size: 0.74rem; line-height: 1.35; color: #b9c8e4; }
+  .rbw-odds { display: grid; gap: 3px; margin-top: 8px; } .rbw-odds div { display: flex; align-items: center; gap: 9px; min-height: 28px; padding: 0 10px; border-radius: 8px; background: rgba(16,26,52,0.95); color: #fff; font: 700 0.86rem var(--font-head); } .rbw-odds b { flex: 1; font: inherit; } .rbw-odds i { font-style: normal; color: var(--emerald); }
+  .rbw-more { margin-top: 9px; font-size: 0.8rem; line-height: 1.4; color: #dbe6fb; } #app-shell .rbw-back { width: 100%; min-height: 46px; margin-top: 10px; }
+  .rbw-ask { text-align: center; } .rbw-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 14px; margin: 10px 0; font: 700 0.95rem var(--font-head); } .rbw-sum span { text-align: right; color: #b9c8e4; } .rbw-sum b { text-align: left; color: var(--gold); } .rbw-warn { margin: 8px 0; color: #ff8d9b; font: 700 0.88rem/1.35 var(--font-head); }
+  .rbw-spin:focus-visible, .rbw-foot .btn:focus-visible, .rbw-back:focus-visible, .rbw-go:focus-visible { outline: 3px solid #fff; outline-offset: -2px; }
+  @media (prefers-reduced-motion: reduce) { .rbw-said.won { animation: none; } }`;
+  document.head.appendChild(css);
+})();
+</script>
+<script id="rb-fx-grail">// Grail Serum (owner, 2026-12-23), won on the prize wheel. Each one adds 15% of the BASE grail chance of a pack, at most +50% of it.
+// The boost ends 5 minutes after the FIRST serum or after 100 packs, whichever is first. More serums add strength, never time or packs.
+// It belongs to the difficulty where it was used, saved in extra.grail[difficulty] = { n: serums, end: time it ends, opened: packs, seen: latest time seen }.
+// The time is the real clock, so it goes on when the difficulty is switched or the game is closed.
+// Needs shop.js before it (counts) and the odds block with rbOdds; odds.js asks here for every pack. Goes in right after rb-fx-wheel.
+//   rbGrail.share()      what the boost adds now, as a share of the base chance (0 to 0.5)
+//   rbGrail.usePack()    the same for a pack being opened, and counts that pack; unusePack() takes the count back
+//   rbGrail.open(from)   opens the window (from "shop": closing it goes back there)      rbGrail.use()  uses one      rbGrail.button()  USE button for the shop
+(function rbGrailSerum() {
+  "use strict";
+  if (typeof window.rbSerumCount !== "function" || !window.rbOdds) return;
+  const ID = "grail";
+  const TUNE = {
+    each: 0.15, cap: 0.5, // shares of the base grail chance
+    time: 5 * 60000,      // ms from the first serum
+    packs: 100,           // packs from the first serum
+    pause: 450,           // ms in which a second tap does nothing
+  };
+  (rbFx.tune = rbFx.tune || {})[ID] = TUNE;
+  rbFx.define({ id: ID, name: "Grail Serum", about: "Raises your grail chance for a short time." });
+
+  const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+  const count = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.floor(Number(v))) : 0); // saved numbers may be damaged
+  const most = () => Math.ceil(TUNE.cap / TUNE.each - 1e-9);
+  const strength = (n) => Math.min(TUNE.cap, Number((n * TUNE.each).toFixed(6)));
+  const pct = (share) => `+${Number((share * 100).toFixed(1))}%`;
+  const saved = () => { const all = plain(gameState.extra) && gameState.extra[ID]; return plain(all) ? all : null; };
+  let ended = null; // { g, d } a boost that ran out and still has to be told and saved
+
+  // The running boost of a difficulty, or null. Repairs damaged data and removes what is over.
+  // Clock set back: the end moves back with it, so the time that was left stays the same.
+  function boost(d = gameState.difficulty) {
+    const all = saved();
+    if (!all || !(d in all)) return null;
+    const r = all[d], t = Date.now();
+    const good = plain(r) && count(r.n) > 0 && Number.isFinite(r.end) && Number.isFinite(r.seen);
+    if (good) {
+      r.n = Math.min(most(), count(r.n)); r.opened = count(r.opened);
+      if (t < r.seen) r.end -= r.seen - t;
+      r.end = Math.min(r.end, t + TUNE.time); r.seen = t;
+      if (r.end > t && r.opened < TUNE.packs) return r;
+    }
+    delete all[d];
+    ended = { g: gameState, d, why: good && r.opened >= TUNE.packs ? `${TUNE.packs} packs opened` : "time is up" };
+    return null;
+  }
+  const running = () => (rbFx.on(ID) ? boost() : null);
+  const share = () => { const r = running(); return r ? strength(r.n) : 0; };
+  function usePack() { const r = running(); if (!r) return 0; r.opened++; return strength(r.n); }
+  function unusePack() { const all = saved(), r = all && all[gameState.difficulty]; if (r && r.opened > 0) r.opened--; }
+
+  // ---------- using one ----------
+  let last = -1e9, from = "", shown = "", from0 = 0;
+  const now = () => performance.now(), tooSoon = () => now() - last < TUNE.pause;
+  const inFight = () => Boolean(activeBattle || rbBattleBusy), busy = () => Boolean(packRipState || fusionAnimState);
+  const state = () => { const r = running(); return `${gameState.difficulty} ${r ? r.n : 0}`; };
+  const full = () => share() >= TUNE.cap - 1e-9;
+  function use() {
+    if (!rbFx.on(ID) || busy() || tooSoon() || rbBlockIfInBattle("use a serum")) return false;
+    if (rbSerumCount("grail") < 1) { showToast("You have no Grail Serum here.", "err"); return false; }
+    if (full()) { showToast("Your grail boost is already at the limit.", "err"); return false; }
+    if (state() !== shown) { draw(); return false; } // the boost ended while the window was open: first show the new numbers
+    last = now(); from0 = share();
+    const d = gameState.difficulty, r = boost(), t = Date.now();
+    rbAddSerum("grail", -1);
+    const all = rbFx.edit(ID);
+    all[d] = r ? { ...r, n: r.n + 1 } : { n: 1, end: t + TUNE.time, opened: 0, seen: t };
+    ended = null;
+    saveState(); // serum and boost in one save
+    playSfx("grail"); updateHUD(); rbSafeRender(); draw(true);
+    return true;
+  }
+
+  // ---------- time ----------
+  const clock = (r) => { const s = Math.max(0, Math.ceil((r.end - Date.now()) / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+  const packs = (r) => { const n = TUNE.packs - r.opened; return `${n} pack${n === 1 ? "" : "s"}`; };
+  const write = (sel, text) => { for (const e of document.querySelectorAll(sel)) if (e.textContent !== text) e.textContent = text; };
+  const sheet = () => document.getElementById("modal-content"), isOpen = () => document.getElementById("modal-backdrop").classList.contains("open");
+  function tick() { // once a second: only the numbers change; the page is drawn again once, when the boost is over
+    if (document.hidden) return;
+    const all = saved();
+    if (all) for (const d of Object.keys(all)) boost(d);
+    const r = running();
+    if (r) { write(".rbgs-time", clock(r)); write(".rbgs-packs", packs(r)); }
+    if (!ended || rbBattleBusy || busy()) return;
+    const e = ended; ended = null;
+    if (e.g !== gameState) return;
+    saveState(); // or a clock set back later could bring it to life again
+    if (!rbFx.on(ID)) return;
+    if (e.d === gameState.difficulty) showToast(`Grail Serum ended: ${e.why}.`);
+    if (document.querySelector(".rbgs-badge")) rbSafeRender();
+    if (!isOpen()) return;
+    const odds = sheet().querySelector(".rbo-head[data-mode]");
+    if (sheet().querySelector(".rbgs")) { last = now(); draw(); } // a tap meant for the old numbers does nothing
+    else if (odds) openPackOddsModal(Number(odds.dataset.pack), odds.dataset.mode);
+  }
+  setInterval(tick, 1000);
+
+  // ---------- windows ----------
+  const head = `<div class="rbf-head"><div class="section-title" style="margin:0;">GRAIL SERUM</div><button class="btn-mini rbf-x" onclick="rbGrail.close()" aria-label="Close">✕</button></div>`;
+  function draw(used = false) {
+    const r = running(), have = rbSerumCount("grail"), was = r ? strength(r.n) : 0, o = rbOdds.now(), base = rbOdds.grail(o.pack, o.mode, 0);
+    const next = strength((r ? r.n : 0) + 1), more = have > 0 && was < TUNE.cap - 1e-9 && !used;
+    const a = used ? from0 : was, b = used ? was : next, both = used || more, off = inFight();
+    shown = state();
+    const chance = (s) => `${rbOdds.grail(o.pack, o.mode, s)}%`;
+    openModal(`<div class="rbgs">${head}
+      ${used ? `<div class="rbgs-ok" role="status">🏆 Serum used! Grail chance ${pct(was)}</div>` : ""}
+      <div class="rbgs-what">${o.pack.name} Pack • ${o.name} odds</div>
+      <div class="rbgs-sum"><div><small>${both ? "BEFORE" : "GRAIL CHANCE"}</small><b>${chance(both ? a : was)}</b></div>${both ? `<i aria-hidden="true">➜</i><div class="up"><small>${used ? "NOW" : "AFTER"}</small><b>${chance(b)}</b></div>` : ""}</div>
+      ${a || (!both && was) ? `<div class="rbgs-base">Without serum: ${base}%</div>` : ""}
+      ${r ? `<div class="rbgs-left"><span>Boost <b>${pct(was)}</b></span><span>Time <b class="rbgs-time">${clock(r)}</b></span><span>Left <b class="rbgs-packs">${packs(r)}</b></span></div>` : ""}
+      ${more && next - was < TUNE.each - 1e-6 ? `<div class="rbgs-warn">This one adds only ${pct(next - was)}, because the limit is ${pct(TUNE.cap)}.</div>` : ""}
+      ${was >= TUNE.cap - 1e-9 ? `<div class="rbgs-warn">This is the limit. Keep your other serums for later.</div>` : ""}
+      ${off ? `<div class="rbgs-warn">Finish your battle first.</div>` : ""}
+      <div class="rbgs-rule">${more ? (r ? "It adds strength, not time or packs." : `Ends after ${TUNE.time / 60000} minutes or ${TUNE.packs} packs, whichever comes first. The time goes on when you close the game.`) : r ? "Ends when the time or the packs run out." : `Each serum adds ${pct(TUNE.each)} of the normal grail chance, up to ${pct(TUNE.cap)}, for ${TUNE.time / 60000} minutes or ${TUNE.packs} packs.`} Works on ${gameState.difficulty.toUpperCase()} only.</div>
+      <div class="rbgs-have">You have <b>${have}</b>${have || r ? "" : ". Win one on the prize wheel."}</div>
+      <div class="rbgs-two">${used ? `<button class="btn" ${have && was < TUNE.cap - 1e-9 ? "" : "disabled"} onclick="rbGrail.more()">USE ANOTHER</button><button class="btn btn-gold" onclick="rbGrail.packs()">TO THE PACKS</button>`
+        : more ? `<button class="btn" onclick="rbGrail.close()">CANCEL</button><button class="btn btn-gold rbgs-use" ${off ? "disabled" : ""} onclick="rbGrail.use()">USE 1 SERUM</button>`
+          : `<button class="btn one" onclick="rbGrail.close()">OK</button>`}</div></div>`);
+  }
+  function open(where = "") {
+    if (!rbFx.on(ID) || busy()) return;
+    from = where; playSfx("click"); draw();
+  }
+  function close() { if (from === "shop" && rbFx.on("shop")) { from = ""; rbShop.back(); } else closeModal(); }
+  window.rbGrail = {
+    share, usePack, unusePack, open, use, close, tick,
+    more() { if (tooSoon() || !rbFx.on(ID) || busy()) return; last = now(); playSfx("click"); draw(); },
+    packs() { if (tooSoon()) return; from = ""; closeModal(); if (gameState.activeTab !== "shop" && !busy()) { gameState.activeTab = "shop"; saveState(); rbSafeRender(); } },
+    button() { // the Grail Serum row of the shop
+      if (!rbFx.on(ID)) return "";
+      const n = rbSerumCount("grail"), r = running(), no = !n || inFight() || full();
+      return `<button class="btn btn-gold rbgs-row" ${no ? "disabled" : ""} onclick="rbGrail.open('shop')" aria-label="Use a Grail Serum, you have ${n}"><small>${r ? `${pct(strength(r.n))} NOW` : `${pct(TUNE.each)} EACH`}</small><span>${full() ? "LIMIT" : "USE"}</span></button>`;
+    },
+  };
+  rbFx.hub(ID, "Grail Serum", "🏆", () => open(), () => rbSerumCount("grail") > 0 && !share(), 12);
+  rbFx.slot(ID, "shop", () => {
+    const r = running();
+    return r ? `<button class="rbgs-badge" onclick="rbGrail.open()" aria-label="Grail Serum is active, tap for details"><span aria-hidden="true">🏆</span><b>GRAIL ${pct(strength(r.n))}</b><span class="rbgs-time">${clock(r)}</span><span class="rbgs-packs">${packs(r)}</span></button>` : "";
+  }, 30);
+
+  const css = document.createElement("style");
+  css.textContent = `
+  .rbgs-badge { width: 100%; min-height: 44px; margin-bottom: 6px; padding: 0 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-radius: 14px; border: 1.5px solid var(--gold); background: linear-gradient(180deg, rgba(92,62,8,0.95), rgba(38,24,6,0.97)); color: #fff; font: 700 0.86rem var(--font-head); white-space: nowrap; cursor: pointer; }
+  .rbgs-badge b { flex: 1; text-align: left; font: 800 0.9rem var(--font-head); color: var(--gold); } .rbgs-time, .rbgs-packs { font-variant-numeric: tabular-nums; }
+  .rbgs { text-align: center; } .rbgs-ok { margin-bottom: 8px; font: 800 1rem/1.35 var(--font-head); color: var(--emerald); } .rbgs-what { font: 700 0.86rem var(--font-head); color: #cfdcf5; }
+  .rbgs-sum { display: flex; align-items: center; justify-content: center; gap: 16px; margin: 8px 0 4px; } .rbgs-sum small { display: block; font: 700 0.7rem var(--font-head); color: #b9c8e4; } .rbgs-sum b { font: 800 1.5rem var(--font-head); color: #fff; } .rbgs-sum .up b { color: var(--gold); } .rbgs-sum i { font-style: normal; color: var(--gold); }
+  .rbgs-base { font-size: 0.78rem; color: #b9c8e4; }
+  .rbgs-left { display: flex; justify-content: space-between; gap: 6px; margin: 10px 0; padding: 9px 11px; border-radius: 12px; border: 1.5px solid rgba(255,207,77,0.55); background: rgba(255,207,77,0.1); font: 700 0.8rem var(--font-head); color: #cfdcf5; white-space: nowrap; } .rbgs-left b { color: #fff; }
+  .rbgs-warn { margin: 8px 0; font: 700 0.86rem/1.35 var(--font-head); color: var(--gold); } .rbgs-rule { margin: 8px 0; font-size: 0.82rem; line-height: 1.4; color: #dbe6fb; } .rbgs-have { font: 700 0.86rem var(--font-head); color: #b9c8e4; } .rbgs-have b { color: var(--emerald); }
+  .rbgs-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; } #app-shell .rbgs-two .btn { min-height: 48px; padding: 4px 6px; font-size: 0.86rem; } .rbgs-two .one { grid-column: 1 / -1; }
+  @media (max-height: 720px) { #screen:has(.rbgs-badge) .pack-stage .pull-range-row { display: none; } } /* as in fit.js: min and max pull are in the odds window too */
+  .rbgs-badge:focus-visible, .rbgs-two .btn:focus-visible, .rbgs-row:focus-visible { outline: 3px solid #fff; outline-offset: -2px; }`;
+  document.head.appendChild(css);
+  if (gameState.activeTab === "shop" && !packRipState) renderActiveTab();
+})();
+</script>
+<script id="rb-fx-serum">// Rare Serum windows (always on, no switch; owner, 2026-12-23): +1 level for a team monster at level 100 or more, up to 115.
+// The levels themselves (extra.serumLv, stats, HP, Vault, other difficulties) are in growth.js, window.rbSerum; the serums are counted by shop.js.
+// Ways in: USE in the shop's Rare Serum row (added here, shop.js is unchanged) and a button on each TEAM monster that can take one.
+//   rbUseRareSerum()     pick a monster      rbUseRareSerum(uid)  asks for that one
+(function rbRareSerum() {
+  "use strict";
+  if (!window.rbSerum || !window.rbSerumCount) return; // needs growth.js and shop.js
+  const PAUSE = 450; // ms in which a second tap does nothing
+  let asked = null, last = -1e9;
+  const now = () => performance.now(), diff = () => gameState.difficulty.toUpperCase(), have = () => rbSerumCount("rare");
+  const locked = () => Boolean(activeBattle || rbBattleBusy), busy = () => Boolean(packRipState || fusionAnimState);
+  const member = (uid) => gameState.team.find((p) => p.uid === uid);
+  const head = `<div class="rbf-head"><div class="section-title" style="margin:0;">RARE SERUM</div><button class="btn-mini rbf-x" onclick="closeModal()" aria-label="Close">✕</button></div>`;
+  const pic = (p) => `<div class="roster-thumb">${getMonsterImgTag(p.dexId, p.sourceCard.finishKey, p.sourceCard.artVariant)}</div>`;
+  const hold = () => { const b = document.getElementById("rbv-two"); if (b) rbHoldTaps(b); };
+
+  function pick() {
+    const rows = gameState.team.map((p) => {
+      const why = rbSerum.why(p) || (have() ? "" : "No serum left");
+      return `<button class="rbv-row" data-uid="${p.uid}" ${why || locked() ? "disabled" : ""} onclick="rbUseRareSerum('${p.uid}')">${pic(p)}<span><b>${p.name}</b><small>${why ? `Lv.${p.level} • ${why}` : `Lv.${p.level} → <i>${p.level + 1}</i>`}</small></span></button>`;
+    }).join("");
+    openModal(`${head}<div class="rbv-note">You have <b>${have()}</b> on ${diff()}. One serum gives a team monster at level 100 or more <b>+1 level</b>, up to ${rbSerum.top}. The level counts on ${diff()} only.</div>
+      ${locked() ? `<div class="rbv-warn">Finish your battle first.</div>` : ""}<div class="rbv-list">${rows || `<div class="rbv-note">No monster on your team.</div>`}</div>`);
+  }
+  function ask(uid) {
+    const p = member(uid), why = p && rbSerum.why(p);
+    if (!p || !have()) return pick();
+    if (why) { showToast(why, "err"); return pick(); }
+    asked = uid;
+    openModal(`<div class="rbv-box">${pic(p)}<div class="section-title" style="justify-content:center;">USE A RARE SERUM?</div>
+      <div class="rbv-big">${p.name}<br>Lv.${p.level} → <i>${p.level + 1}</i></div>
+      <div class="rbv-note">Counts on ${diff()} only. It can't be undone. You have ${have()}.</div>
+      <div id="rbv-two" class="rbv-two"><button class="btn" onclick="rbUseRareSerum()">CANCEL</button><button class="btn btn-gold" onclick="rbUseRareSerum.yes()">USE</button></div></div>`);
+    hold();
+  }
+  function yes() {
+    const uid = asked, p = member(uid);
+    asked = null; // one question, one serum
+    if (!p || busy() || rbBlockIfInBattle("use a Rare Serum")) return false;
+    const was = { ...p };
+    if (!have() || !rbSerum.raise(uid)) { pick(); return false; }
+    rbAddSerum("rare", -1);
+    last = now();
+    saveState(); // serum and level in one save
+    playSfx("victory"); rbSafeRender();
+    const line = (name, k) => `<span>${name}</span><b>${was[k]} → <i>${p[k]}</i></b>`, more = have() && !rbSerum.why(p);
+    openModal(`<div class="rbv-box" role="status">${pic(p)}<div class="section-title" style="justify-content:center;">LEVEL UP!</div>
+      <div class="rbv-big">${p.name} is now <i>Lv.${p.level}</i></div>
+      <div class="rbv-sum">${line("Max HP", "maxHp")}${line("Attack", "atk")}${line("Defense", "def")}${line("Speed", "spe")}${line("Special", "spc")}</div>
+      <div class="rbv-note">${have()} left on ${diff()}.${p.level >= rbSerum.top ? ` ${p.name} is at the highest level.` : ""}</div>
+      <div id="rbv-two" class="rbv-two">${more ? `<button class="btn" onclick="rbUseRareSerum('${uid}')">USE ANOTHER</button>` : ""}<button class="btn btn-gold" ${more ? "" : `style="grid-column:1/-1;"`} onclick="closeModal()">DONE</button></div></div>`);
+    hold();
+    return true;
+  }
+  window.rbUseRareSerum = function (uid) {
+    asked = null;
+    if (busy() || now() - last < PAUSE || rbBlockIfInBattle("use a Rare Serum")) return;
+    playSfx("click");
+    if (uid) ask(uid); else pick();
+  };
+  window.rbUseRareSerum.yes = yes;
+  const use = window.rbUseRareSerum;
+
+  // ---------- shop ----------
+  const baseOpen = openModal;
+  openModal = function (...a) {
+    const r = baseOpen.apply(this, a), b = have() && document.querySelector('#modal-content .rbsh-row [data-ware="rareSerum"]');
+    if (b && window.rbUseRareSerum === use) { b.parentElement.classList.add("rbv-shop"); b.insertAdjacentHTML("afterend", `<button class="btn rbv-go" ${locked() ? "disabled" : ""} onclick="rbUseRareSerum()">🧬 USE A SERUM</button>`); }
+    return r;
+  };
+
+  // ---------- TEAM and VAULT: the added levels, and the button ----------
+  const mark = (p) => { // here, or where they wait
+    const n = rbSerum.levels(p.uid), all = rbSerum.all(p.uid);
+    if (!all.length) return "";
+    return n ? ` <b class="rbv-plus" aria-label="${n} serum levels">🧬+${n}</b>` : ` <b class="rbv-plus away">🧬 ${all.map(([d, m]) => `${d.toUpperCase()} +${m}`).join(", ")}</b>`;
+  };
+  const marked = (base, lists, find, button) => function (...a) {
+    const html = base.apply(this, a), n = have(), byUid = new Map(lists.flatMap((k) => gameState[k] || []).map((p) => [p.uid, p]));
+    return html.split('<div class="roster-row').map((row) => {
+      const m = find.exec(row), p = m && byUid.get(m[1]);
+      if (!p || !p.sourceCard) return row;
+      const out = row.replace(`Lv.${p.level}</span>`, (t) => t + mark(p));
+      return button && n && gameState.team.includes(p) && !rbSerum.why(p)
+        ? out.replace(/(<div class="rb-item-btns"[^>]*>)/, (t) => `${t}<button class="btn-mini accent rbv-team" ${locked() ? "disabled" : ""} onclick="rbUseRareSerum('${p.uid}')">🧬 RARE SERUM: Lv.${p.level + 1}</button>`) : out;
+    }).join('<div class="roster-row');
+  };
+  renderTeamView = marked(renderTeamView, ["team", "storagePokemon"], /moveTo(?:Team|Storage)\('([^']+)'\)/, true);
+  renderVaultView = marked(renderVaultView, ["vault"], /takeFromVault\('([^']+)'\)/, false);
+
+  const css = document.createElement("style");
+  css.textContent = `
+  .rbv-list { display: grid; gap: 7px; }
+  .rbv-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 62px; padding: 6px 8px; border-radius: 12px; border: 1.5px solid rgba(190,150,255,0.6); background: rgba(34,24,72,0.95); color: #fff; text-align: left; cursor: pointer; } .rbv-row:disabled { opacity: 0.55; border-color: rgba(120,190,255,0.3); background: rgba(16,26,52,0.95); cursor: default; }
+  .rbv-row .roster-thumb { width: 50px; height: 50px; } .rbv-row b { display: block; font: 700 0.92rem var(--font-head); } .rbv-row small { display: block; color: #cfdcf5; font: 600 0.8rem/1.3 var(--font-head); }
+  .rbv-row i, .rbv-big i, .rbv-sum i { font-style: normal; color: var(--gold); }
+  .rbv-note { margin-bottom: 10px; color: #b9c8e4; font-size: 0.8rem; line-height: 1.4; } .rbv-note b { color: #fff; } .rbv-warn { margin-bottom: 8px; color: #ff8d9b; font: 700 0.88rem var(--font-head); }
+  .rbv-box { text-align: center; } .rbv-box > .roster-thumb { width: 84px; height: 84px; margin: 0 auto 8px; }
+  .rbv-big { margin: 8px 0; font: 800 1.05rem/1.4 var(--font-head); }
+  .rbv-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 14px; margin: 10px 0; font: 700 0.9rem var(--font-head); } .rbv-sum span { text-align: right; color: #b9c8e4; } .rbv-sum b { text-align: left; }
+  .rbv-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; } .rbv-two .btn { min-height: 48px; }
+  .rbv-shop { flex-wrap: wrap; } #app-shell .rbsh-row .rbv-go { flex: 1 0 100%; min-height: 44px; color: #fff; }
+  .rbv-plus { color: #d9b8ff; font: 700 0.76rem var(--font-head); white-space: nowrap; } .rbv-plus.away { opacity: 0.75; font-size: 0.68rem; }
+  #app-shell .rbv-team { grid-column: 1 / -1; min-height: 44px; border-color: rgba(190,150,255,0.8); }
+  .rbv-row:focus-visible, .rbv-two .btn:focus-visible, .rbv-go:focus-visible, .rbv-team:focus-visible { outline: 3px solid #fff; outline-offset: -2px; }`;
+  document.head.appendChild(css);
+  if (["team", "vault"].includes(gameState.activeTab) && !packRipState) renderActiveTab();
+})();
+</script>
 <script id="rb-fx-steady">// No flicker (always on, no switch; looks only). Phones could not keep up with effects that never stopped: 60 cards in a list meant 140 moving
 // effects and 280 blended layers, and the panels blurred a background that was itself moving. In lists the foil stands still now; an opened card still moves.
 (function () {
@@ -8505,7 +9393,7 @@ rbRestoreSavedBattle(true);
 (function () {
   "use strict";
   const price = () => TIER_SKIP_COST[gameState.difficulty], ready = () => !activeBattle && !rbBattleBusy;
-  const canSkip = () => gameState.beatenDifficulties.includes(gameState.difficulty) && gameState.climbTier < MAX_TIERS - 1;
+  const canSkip = () => !rbSkipLock(MAX_TIERS) && gameState.climbTier < MAX_TIERS - 1;
   const standing = () => gameState.team.some((p) => !p.isFainted);
   let lost = null; // { tier, difficulty } of the window that is open
   // Cards and money are added (and saved) the moment a fight is won. Pressing PLAY AGAIN keeps a running total of that run (owner, 2026-12-21).
