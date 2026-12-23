@@ -1210,7 +1210,7 @@
                 <span style="font-size:0.62rem;color:${p.glow};">${c.type.toUpperCase()}</span>
               </div>
               <div class="card-evo-line">${evoText}</div>
-              <div class="card-moves-strip">⚡ ${moveNames}</div>
+              <div class="card-moves-strip">${c.moves.slice(0, 2).map((k) => `${(window.rbTypeIcon ? rbTypeIcon((MOVES_DB[k] || {}).type || c.type, 12, "mvs") : "")} ${MOVES_DB[k] ? MOVES_DB[k].name : k}`).join(" • ")}</div>
               <div class="card-footer-bar">
                 <span class="val-pill">${c.isExclusiveGrail ? "★ " : ""}${formatMoney(c.value)}</span>
                 <span class="finish-tag">${c.finishSymbol} ${c.finishLabel}</span>
@@ -1243,7 +1243,7 @@
                 <span style="font-size:0.62rem;color:${p.glow};">${c.type.toUpperCase()}</span>
               </div>
               <div class="card-evo-line">${evoText}</div>
-              <div class="card-moves-strip">⚡ ${moveNames}</div>
+              <div class="card-moves-strip">${c.moves.slice(0, 2).map((k) => `${(window.rbTypeIcon ? rbTypeIcon((MOVES_DB[k] || {}).type || c.type, 12, "mvs") : "")} ${MOVES_DB[k] ? MOVES_DB[k].name : k}`).join(" • ")}</div>
               <div class="card-footer-bar">
                 <span class="val-pill">${c.isExclusiveGrail ? "★ " : ""}${formatMoney(c.value)}</span>
                 <span class="finish-tag">${c.finishSymbol} ${c.finishLabel}</span>
@@ -2034,7 +2034,7 @@
               <div class="fighter-sprite-box ${lastBattleFx.playerAnim}">${getMonsterImgTag(p.dexId, p.sourceCard.finishKey, p.sourceCard.artVariant)}</div>
             </div>
             <div class="battle-log-box">${activeBattle.log.map((l) => `<div>${l}</div>`).join("")}</div>
-            <div class="move-grid">${p.moves.map((m, i) => `<button class="btn move-btn" onclick="playerBattleMove(${i})"><span style="font-size:0.8rem;">${m.name}</span><span style="font-size:0.62rem;color:var(--cyan);">${m.type} • ${m.currentPp}/${m.maxPp} PP</span></button>`).join("")}</div>
+            <div class="move-grid">${p.moves.map((m, i) => `<button class="btn move-btn" onclick="playerBattleMove(${i})"><span style="font-size:0.8rem;">${m.name}</span><span style="font-size:0.62rem;color:var(--cyan);">${(window.rbTypeIcon ? rbTypeIcon(m.type, 14, "mvb") : "")}${m.type} • ${m.currentPp}/${m.maxPp} PP</span></button>`).join("")}</div>
             <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:7px;">${gameState.team.filter((x) => !x.isFainted && x.uid !== p.uid).map((x) => `<button class="btn-mini accent" onclick="switchBattlePokemon('${x.uid}')">SWAP: ${x.name}</button>`).join("")}</div>
           </div>`;
       }
@@ -2793,6 +2793,41 @@ function convertPokemonToBattleCard(pkmnUid, fromStorage = false) {
   rbSafeRender();
 }
 
+// TO B-CARD asks first, so a stray tap does nothing (owner, 2026-12-23). The convert functions stay the direct action and check everything again.
+let rbBCardAsked = null;
+function rbHoldTaps(el) { // a double tap must not go through
+  el.style.pointerEvents = "none";
+  setTimeout(() => { el.style.pointerEvents = ""; }, 500);
+}
+
+function rbOpenToBCards(uid, from) { // from: "team", "storagePokemon" or "vault"
+  if (rbBlockIfInBattle("move a monster to Battle Cards")) return;
+  const p = gameState[from].find((x) => x.uid === uid);
+  if (!p) return;
+  rbBCardAsked = { uid, from };
+  openModal(`
+    <div class="section-title">SEND TO B-CARDS?</div>
+    <p style="margin-bottom:8px;font-family:var(--font-head);font-weight:700;">${p.name} <span class="muted">Lv.${p.level}</span> <span style="color:var(--emerald);">${formatMoney(p.sourceCard.value)}</span></p>
+    <p class="muted" style="margin-bottom:12px;line-height:1.45;">It becomes a card in B-CARDS: it can't battle anymore and can't become a monster again.</p>
+    <div id="rb-bcard-row" style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">
+      <button class="btn" style="min-height:44px;" onclick="closeModal()">CANCEL</button>
+      <button class="btn btn-gold" style="min-height:44px;" onclick="convertAskedToBattleCard()">SEND TO B-CARDS</button>
+    </div>
+  `);
+  rbHoldTaps(document.getElementById("rb-bcard-row"));
+}
+
+function convertAskedToBattleCard() {
+  const a = rbBCardAsked;
+  rbBCardAsked = null;
+  if (!a) return;
+  closeModal();
+  rbHoldTaps(document.getElementById("screen")); // a second tap must not press what is under the button
+  if (rbBlockIfInBattle("move a monster to Battle Cards")) return;
+  if (a.from === "vault") convertVaultedToBattleCard(a.uid);
+  else convertPokemonToBattleCard(a.uid, a.from === "storagePokemon");
+}
+
 function moveToTeam(uid) {
   if (rbBlockIfInBattle("change your team")) return;
   if (gameState.team.length >= 6) return showToast("Active Team is full (6/6).", "err");
@@ -2841,13 +2876,73 @@ function useItemOnPokemon(itemKey, pkmnUid, fromStorage = false) {
   rbSafeRender();
 }
 
+// ---- Vault lock (owner, 2026-12-23): deposits open once Easy is beaten and its Ascension Pack is opened ----
+// gameState.vaultOpened is set when an Easy pack is opened, so a later Easy pack that waits does not lock the Vault again.
+// Without it (older saves): Easy beaten and no Easy pack waiting is enough. A new game has neither, so it starts locked.
+// Only putting in is locked. Taking out, TO B-CARD and the checkpoint reset always work as before.
+function rbVaultOpen() {
+  return gameState.beatenDifficulties.includes("easy") && (gameState.vaultOpened === true || !(gameState.ascensionPacks && gameState.ascensionPacks.easy || []).length);
+}
+
+function rbVaultLockText() { // "" when it is open
+  if (rbVaultOpen()) return "";
+  if (!gameState.beatenDifficulties.includes("easy")) return "Beat EASY and open its Ascension Pack to unlock deposits.";
+  return `Open your EASY Ascension Pack (on PACKS${gameState.difficulty === "easy" ? "" : ", when you play EASY"}) to unlock deposits.`;
+}
+
+// ---- Vault price (owner, 2026-12-23): 2 x the top pack of the difficulty being played, plus half of that for each monster in the Vault right now ----
+// Easy 10, 15, 20... Max 10,000, 15,000, 20,000... Taking one out is free and brings the price down again.
+function rbVaultFee() {
+  return (DIFF_PACK_RULES[gameState.difficulty] || DIFF_PACK_RULES.easy).maxPack * (2 + gameState.vault.length);
+}
+
+function rbShortMoney(amount) { // for small buttons: $10, $1,500, $12.5K. Rounds up, so it never shows less than the real price
+  return amount < 10000 ? `$${Math.ceil(amount).toLocaleString("en-US")}` : `$${(Math.ceil(amount / 100) / 10).toLocaleString("en-US")}K`;
+}
+
+function rbVaultRefusal() { // why nothing can be put in right now, "" when it can
+  if (!rbVaultOpen()) return rbVaultLockText();
+  return gameState.bank < rbVaultFee() ? `Vault fee is ${formatMoney(rbVaultFee())}.` : "";
+}
+
+// The VAULT button asks first, because the price can be thousands. depositToVault stays the direct action and checks everything again.
+let rbVaultAsked = null;
+function rbAskVault(uid, fromStorage = false) {
+  if (rbBlockIfInBattle("vault a monster")) return;
+  const no = rbVaultRefusal(), p = (fromStorage ? gameState.storagePokemon : gameState.team).find((x) => x.uid === uid);
+  if (no) return showToast(no, "err");
+  if (!p) return;
+  rbVaultAsked = { uid, fromStorage, fee: rbVaultFee() };
+  openModal(`
+    <div class="section-title">PUT IN VAULT?</div>
+    <p style="margin-bottom:8px;font-family:var(--font-head);font-weight:700;">${p.name} <span class="muted">Lv.${p.level}</span></p>
+    <p class="muted" style="margin-bottom:12px;line-height:1.45;">Costs <strong id="rb-vault-price" style="color:var(--gold);">${formatMoney(rbVaultAsked.fee)}</strong>. Free to take out again.</p>
+    <div id="rb-vault-row" style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">
+      <button class="btn" style="min-height:44px;" onclick="closeModal()">CANCEL</button>
+      <button class="btn btn-gold" style="min-height:44px;" onclick="rbVaultAskedMonster()">VAULT IT</button>
+    </div>
+  `);
+  rbHoldTaps(document.getElementById("rb-vault-row"));
+}
+
+function rbVaultAskedMonster() {
+  const a = rbVaultAsked;
+  rbVaultAsked = null;
+  if (!a) return;
+  closeModal();
+  rbHoldTaps(document.getElementById("screen")); // a second tap must not press what is under the button
+  if (a.fee !== rbVaultFee()) return rbAskVault(a.uid, a.fromStorage); // never charge a price that was not shown
+  depositToVault(a.uid, a.fromStorage);
+}
+
 function depositToVault(pkmnUid, fromStorage = false) {
   if (rbBlockIfInBattle("vault a monster")) return;
-  if (gameState.bank < VAULT_DEPOSIT_FEE) return showToast(`Vault fee is ${formatMoney(VAULT_DEPOSIT_FEE)}.`, "err");
+  const no = rbVaultRefusal(), fee = rbVaultFee();
+  if (no) return showToast(no, "err");
   const arr = fromStorage ? gameState.storagePokemon : gameState.team;
   const idx = arr.findIndex((p) => p.uid === pkmnUid);
   if (idx === -1) return;
-  gameState.bank = Number((gameState.bank - VAULT_DEPOSIT_FEE).toFixed(2));
+  gameState.bank = Number((gameState.bank - fee).toFixed(2));
   const vaulted = arr.splice(idx, 1)[0];
   if (!DIFFICULTIES.includes(vaulted.vaultFrom)) vaulted.vaultFrom = gameState.difficulty;
   gameState.vault.push(vaulted);
@@ -2925,10 +3020,62 @@ function rbCleanRuns(runs) { // a save can be edited or old: only whole, usable 
   return out;
 }
 
+// ---- Version 1.14: one step at a time (owner, 2026-12-23): easy, then normal, hard, ultra, max ----
+// The nearest earlier difficulty that still has to be beaten, or "" when d is open. Every earlier one counts, so nothing can be skipped.
+function rbLockedBy(d) {
+  const beaten = Array.isArray(gameState.beatenDifficulties) ? gameState.beatenDifficulties : [];
+  return DIFFICULTIES.slice(0, Math.max(0, DIFFICULTIES.indexOf(d))).reverse().find((x) => !beaten.includes(x)) || "";
+}
+
+// Would the player be at least as well off on d as in a new game? Otherwise an old save on a locked difficulty stays where it is.
+function rbCanStartOn(d) {
+  const now = gameState;
+  try {
+    gameState = { ...now, ...((now.runs && now.runs[d]) || rbFreshRun()), difficulty: d };
+    return rbCashOut() >= DEFAULT_STATE.bank || rbFirstTierChance() >= RB_GAME_OVER_CHANCE.easy;
+  } finally { gameState = now; }
+}
+
+// Saves from before the lock: a game on a locked difficulty is parked like in any switch and waits there until it opens.
+// Looked at once for every loaded game (page load, import, save history, online copy), after a fight or window is done.
+let rbLockSeen = null;
+function rbSettleLock() {
+  const g = gameState, from = g.difficulty, by = rbLockedBy(from), backdrop = document.getElementById("modal-backdrop");
+  if (g === rbLockSeen || activeBattle || rbBattleBusy || packRipState || fusionAnimState || g.pendingCard) return;
+  if (backdrop && backdrop.classList.contains("open")) return; // closeModal looks again
+  rbLockSeen = g;
+  const to = by && [...DIFFICULTIES].reverse().find((d) => !rbLockedBy(d) && rbCanStartOn(d));
+  if (!to) return;
+  executeSwitchDifficulty(to);
+  if (gameState.difficulty !== to) return;
+  openModal(`<div class="section-title">${from.toUpperCase()} IS LOCKED NOW</div><p class="muted" style="margin-bottom:12px;line-height:1.45;">Difficulties now open one at a time. Beat ${by.toUpperCase()} to open ${from.toUpperCase()}.<br><br><strong>Nothing is lost.</strong> Your ${from.toUpperCase()} monsters, cards and items wait there. Bank and Vault came with you.</p>
+    <button class="btn btn-gold" style="width:100%;min-height:44px;" onclick="closeModal()">PLAY ON ${to.toUpperCase()}</button>`);
+}
+
+function requestSwitchDifficulty(newDiff) {
+  const from = gameState.difficulty, by = rbLockedBy(newDiff), back = rbLockedBy(from);
+  if (newDiff === from) return;
+  if (by) return showToast(`Beat ${by.toUpperCase()} first!`, "err");
+  openModal(`<div class="section-title">SWITCH TO ${newDiff.toUpperCase()}?</div><p class="muted" style="margin-bottom:12px;">Your ${from.toUpperCase()} monsters, cards and items stay there until you come back. Bank and Vault come with you.${back ? `<br><br><strong>${from.toUpperCase()} then stays locked until you beat ${back.toUpperCase()}.</strong>` : ""}</p><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;"><button class="btn" onclick="closeModal()">CANCEL</button><button class="btn btn-iridescent" onclick="executeSwitchDifficulty('${newDiff}')">CONFIRM</button></div>`);
+}
+
+// DIFF screen: locked difficulties are gray and say what opens them.
+const rbBaseSettingsView = renderSettingsView;
+renderSettingsView = function () {
+  return rbBaseSettingsView().replace(/<button class="btn "( style="[^"]*") onclick="requestSwitchDifficulty\('(\w+)'\)">(<span>\w+<\/span><span[^>]*>)[^<]*/g, (all, style, d, name) => {
+    const by = rbLockedBy(d);
+    return by ? `<button class="btn "${style} disabled>${name}🔒 Beat ${by.toUpperCase()} first` : all;
+  });
+};
+
 function executeSwitchDifficulty(newDiff) {
   if (!DIFFICULTIES.includes(newDiff) || rbBlockIfInBattle("switch difficulty")) return;
   closeModal();
   if (newDiff === gameState.difficulty) return;
+  const by = rbLockedBy(newDiff);
+  if (by) return showToast(`Beat ${by.toUpperCase()} first!`, "err");
+  // An old save on a locked difficulty cannot come back at once, so it may not leave a game that still works for one that does not.
+  if (rbLockedBy(gameState.difficulty) && !rbCanStartOn(newDiff) && !rbIsHopeless()) return showToast(`Bring ${formatMoney(DEFAULT_STATE.bank)} first: ${gameState.difficulty.toUpperCase()} locks when you leave.`, "err");
   rbClearAnimTimers();
   if (gameState.pendingCard) { gameState.rippedCards.push(gameState.pendingCard); gameState.pendingCard = null; }
   packRipState = null;
@@ -2950,11 +3097,23 @@ function executeSwitchDifficulty(newDiff) {
   rbSafeRender();
 }
 
-// Another difficulty where the player can still go on, if there is one.
+// Games that wait on a locked difficulty (only in saves from before the lock). They are no way out, but a game over keeps them.
+function rbLockedRuns() {
+  return Object.fromEntries(Object.entries(gameState.runs || {}).filter(([d, run]) => d !== gameState.difficulty && rbLockedBy(d) && run && RB_RUN_LISTS.some((k) => Array.isArray(run[k]) && run[k].length)));
+}
+
+// Unopened Ascension Packs on a locked difficulty: out of reach for now as well, and also kept.
+function rbLockedPacks() {
+  return Object.fromEntries(Object.entries(gameState.ascensionPacks || {}).filter(([d, packs]) => d !== gameState.difficulty && rbLockedBy(d) && packs && packs.length));
+}
+
+// Another open difficulty where the player can still go on, if there is one.
 function rbOtherWayOut() {
   const now = gameState;
   for (const d of DIFFICULTIES) {
-    const run = d !== now.difficulty && now.runs && now.runs[d];
+    if (d === now.difficulty || rbLockedBy(d)) continue;
+    if (now.ascensionPacks && now.ascensionPacks[d] && now.ascensionPacks[d].length) return d;
+    const run = now.runs && now.runs[d];
     if (!run || !RB_RUN_LISTS.some((k) => run[k].length)) continue;
     try {
       gameState = { ...now, ...run, difficulty: d };
@@ -3005,7 +3164,7 @@ function renderVaultView() {
           <div class="muted">HP ${p.currentHp}/${p.maxHp}${p.isFainted ? " • FAINTED" : ""} • ${formatMoney(p.sourceCard.value)}</div>
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">
             <button class="btn-mini accent" style="min-height:44px;" ${can && !inBattle ? "" : "disabled"} onclick="takeFromVault('${p.uid}')">${can ? "TO TEAM" : `${from.toUpperCase()}${from === "max" ? "" : " AND UP"}`}</button>
-            ${gameState.isPostReset ? `<button class="btn-mini" style="min-height:44px;" ${inBattle ? "disabled" : ""} onclick="convertVaultedToBattleCard('${p.uid}')">TO B-CARD</button>` : ""}
+            ${gameState.isPostReset ? `<button class="btn-mini" style="min-height:44px;" ${inBattle ? "disabled" : ""} onclick="rbOpenToBCards('${p.uid}','vault')">TO B-CARD</button>` : ""}
           </div>
         </div>
       </div>`;
@@ -3013,8 +3172,9 @@ function renderVaultView() {
   return `
     <div class="glass-card">
       <div class="section-title"><span>PERMANENT VAULT</span><span style="color:var(--gold);">${gameState.vault.length} STORED</span></div>
-      <div class="muted" style="margin-bottom:8px;">Costs ${formatMoney(VAULT_DEPOSIT_FEE)} each time. Safe across resets &amp; difficulty switches.</div>
-      ${gameState.vault.length ? gameState.vault.map(row).join("") : `<div class="muted" style="text-align:center;padding:14px;">Empty. Deposit from TEAM!</div>`}
+      <div class="muted" style="margin-bottom:8px;line-height:1.45;">A safe for your best monsters. They survive GAME OVER and come back healed.<br>Use them on the difficulty where you first vaulted them, or a harder one.<br>The next one costs <strong id="rb-vault-next" style="color:var(--gold);">${formatMoney(rbVaultFee())}</strong> on ${gameState.difficulty.toUpperCase()}. Each monster inside raises the price, and harder difficulties cost more. Taking out is free.<br>RESTART GAME erases the Vault.</div>
+      ${rbVaultOpen() ? "" : `<div id="rb-vault-lock" style="margin-bottom:8px;line-height:1.45;color:var(--gold);">🔒 ${rbVaultLockText()}</div>`}
+      ${gameState.vault.length ? gameState.vault.map(row).join("") : `<div class="muted" style="text-align:center;padding:14px;">${rbVaultOpen() ? "Empty. Deposit from TEAM!" : "Empty."}</div>`}
       <button class="btn btn-sell" style="width:100%;margin-top:8px;" onclick="confirmSoftLockReset()">SOFT-LOCK RESET TO CHECKPOINT</button>
     </div>`;
 }
@@ -3022,28 +3182,83 @@ function renderVaultView() {
 // ---- Version 1.2: bankruptcy restart prompt ----
 // V1.9 (owner, 2026-12-19): the game ends as soon as a comeback is practically impossible, not when the last card is sold.
 // Over = selling everything still cannot buy the cheapest pack, AND the monsters have almost no chance in Tier 1 (played out
-// in the background by rbFirstTierChance), AND there is no unopened Ascension Pack on any difficulty.
+// in the background by rbFirstTierChance), AND there is no unopened Ascension Pack on any open difficulty.
 // The limits come from v5-work/balance/comeback.py: below them a player comes back in about 2 percent of the games.
 // Vaulted monsters do not count, but the window offers one that would really help; they stay in the vault when the game restarts.
 const RB_GAME_OVER_CHANCE = { easy: 0.25, other: 0.03 }; // a win pays much more above Easy, so a smaller chance is still worth playing
 const rbChanceMemo = new Map(); // a few results: other difficulties are looked at too
 
+// ---- Version 1.15 (owner, 2026-12-23): items count for what they really do. One potion used to make every fainted monster look rescued. ----
+const rbItemBag = () => Object.fromEntries(Object.keys(DEFAULT_STATE.items).map((k) => [k, Math.max(0, Math.floor(Number((gameState.items || {})[k]) || 0))]));
+
+// One monster after the items in bag, by the rules of useItemOnPokemon: [its health, the items left]. Potions never help a fainted one,
+// and each revive brings back ONE. saveMax tries a revive with potions first and keeps the Max Revive for another monster.
+function rbHealWith(p, bag, saveMax = false) {
+  const left = { ...bag };
+  let hp = p.currentHp;
+  if (p.isFainted) {
+    if (left.revive > 0 && (saveMax || !left.maxRevive)) { left.revive--; hp = Math.max(1, Math.floor(p.maxHp / 2)); }
+    else if (left.maxRevive > 0) { left.maxRevive--; hp = p.maxHp; }
+    else return [0, bag];
+  }
+  const need = Math.ceil((p.maxHp - hp) / 35);
+  if (need > 0) {
+    if (left.potion < need && left.maxPotion > 0) { left.maxPotion--; hp = p.maxHp; }
+    else { hp = Math.min(p.maxHp, hp + 35 * left.potion); left.potion = Math.max(0, left.potion - need); }
+  }
+  return saveMax && p.isFainted && hp < p.maxHp && bag.maxRevive > 0 ? rbHealWith(p, bag) : [hp, left];
+}
+
 // What the player could have in cash: everything that can be sold, and a fusion that goes as well as a normal one can.
+// A monster can be sold only at full health (convertPokemonToBattleCard), so hurt and fainted ones count only as far as the items go.
 function rbCashOut(extra = []) {
-  const ripped = gameState.rippedCards || [], sum = (cards) => cards.reduce((s, c) => s + (Number(c.value) || 0), 0);
-  const items = gameState.items || {}, canHeal = items.potion > 0 || items.maxPotion > 0 || items.revive > 0 || items.maxRevive > 0;
-  const monsters = [...(gameState.team || []), ...(gameState.storagePokemon || []), ...extra].filter((p) => canHeal || (!p.isFainted && p.currentHp >= p.maxHp));
+  const price = (c) => Math.max(Number(c && c.value) || 0, (c && window.rbFx && rbFx.salePrice && Number(rbFx.salePrice(c))) || 0); // a hot type sells for more
+  const ripped = gameState.rippedCards || [], sum = (cards) => cards.reduce((s, c) => s + price(c), 0);
+  const monsters = [...(gameState.team || []), ...(gameState.storagePokemon || []), ...extra], fit = (p) => !p.isFainted && p.currentHp >= p.maxHp;
+  const hurt = monsters.filter((p) => !fit(p)).map((p) => ({ p, v: price(p.sourceCard), need: 1 + Math.ceil((p.maxHp - (p.isFainted ? p.maxHp / 2 : p.currentHp)) / 35) }));
+  let rescued = 0;
+  for (const order of [(a, b) => b.v - a.v, (a, b) => b.v / b.need - a.v / a.need]) for (const saveMax of [false, true]) { // the best of a few ways to share the items
+    let bag = rbItemBag(), total = 0;
+    for (const { p, v } of hurt.sort(order)) {
+      const [hp, left] = rbHealWith(p, bag, saveMax);
+      if (hp >= p.maxHp) { total += v; bag = left; }
+    }
+    rescued = Math.max(rescued, total);
+  }
   const fuse = ripped.length > 1 ? Math.max(1, fusionMissMax((FUSION_ODDS[gameState.difficulty] || FUSION_ODDS.easy).chance)) : 1;
-  return gameState.bank + sum(gameState.battleCards || []) + sum(ripped) * fuse + sum(monsters.map((p) => p.sourceCard || {}));
+  return gameState.bank + sum(gameState.battleCards || []) + sum(ripped) * fuse + sum(monsters.filter(fit).map((p) => p.sourceCard)) + rescued;
+}
+
+// The six strongest the player could send into a fight, each healed with what is left of the items.
+function rbBestSquad(extra = []) {
+  const cards = (gameState.rippedCards || []).filter((c) => c.originPool === "ripped").map(calculatePokemonFromCard);
+  const pool = [...(gameState.team || []), ...(gameState.storagePokemon || []), ...extra, ...cards], squad = [];
+  let bag = rbItemBag();
+  while (squad.length < 6) {
+    let top = null;
+    for (const p of pool) {
+      const [hp, left] = rbHealWith(p, bag), v = p.level * hp / p.maxHp;
+      if (hp > 0 && (!top || v > top.v)) top = { p, hp, left, v };
+    }
+    if (!top) break;
+    pool.splice(pool.indexOf(top.p), 1);
+    squad.push({ ...top.p, currentHp: top.hp, moves: (top.p.moves || []).map((m) => ({ ...m })) });
+    bag = top.left;
+  }
+  const share = (p) => { const [left, full] = rbPpOf(p); return left / Math.max(1, full); };
+  for (const p of squad.filter(rbNeedsPp).sort((a, b) => share(a) - share(b))) { // each refill helps one monster, the emptiest first
+    while (rbNeedsPp(p) && (bag.maxPpRefill > 0 || bag.ppRefill > 0)) {
+      const all = bag.maxPpRefill > 0;
+      bag[all ? "maxPpRefill" : "ppRefill"]--;
+      for (const m of p.moves) { const full = m.maxPp || m.pp || 0; m.currentPp = all ? full : Math.min(full, (Number(m.currentPp) || 0) + Math.ceil(full / 2)); }
+    }
+  }
+  return squad;
 }
 
 // The share of Tier 1 fights these monsters win: the real moves and damage, played out without showing anything.
 function rbFirstTierChance(extra = []) {
-  const items = gameState.items || {}, revive = items.revive > 0 || items.maxRevive > 0, potion = items.potion > 0 || items.maxPotion > 0;
-  const own = [...(gameState.team || []), ...(gameState.storagePokemon || []), ...extra].filter((p) => revive || (!p.isFainted && p.currentHp > 0))
-    .map((p) => ({ ...p, currentHp: revive || potion ? p.maxHp : p.currentHp, moves: (p.moves || []).map((m) => ({ ...m, currentPp: items.ppRefill > 0 || items.maxPpRefill > 0 ? m.maxPp || m.pp : m.currentPp })) }));
-  const cards = (gameState.rippedCards || []).filter((c) => c.originPool === "ripped").map(calculatePokemonFromCard);
-  const squad = [...own, ...cards].sort((a, b) => b.level * b.currentHp / b.maxHp - a.level * a.currentHp / a.maxHp).slice(0, 6);
+  const squad = rbBestSquad(extra);
   if (!squad.length) return 0;
   const diff = gameState.difficulty, key = diff + squad.map((p) => `|${p.sourceCard ? p.sourceCard.uid : p.uid},${p.level},${p.currentHp},${rbPpOf(p)[0]}`).join("");
   if (rbChanceMemo.has(key)) return rbChanceMemo.get(key);
@@ -3095,7 +3310,8 @@ let rbBankruptShown = false; // runtime only: the window opens by itself once, t
 // "over": the game cannot go on. A difficulty: stuck here, but the monsters and cards waiting there can still earn. "": nothing is wrong.
 function rbDeadEnd() {
   if (activeBattle || rbBattleBusy || packRipState || fusionAnimState || gameState.pendingCard) return "";
-  if (Object.values(gameState.ascensionPacks || {}).some((packs) => packs && packs.length > 0)) return "";
+  const packs = (gameState.ascensionPacks || {})[gameState.difficulty]; // only here can it be opened; rbOtherWayOut looks at the other difficulties
+  if (packs && packs.length > 0) return "";
   return rbIsHopeless() ? rbOtherWayOut() || "over" : "";
 }
 
@@ -3107,13 +3323,14 @@ function openBankruptcyPrompt() {
   const end = rbDeadEnd();
   if (!end) return;
   rbBankruptShown = true;
-  if (end !== "over") return openModal(`<div class="section-title">OUT OF MONEY ON ${gameState.difficulty.toUpperCase()}</div><p class="muted" style="margin-bottom:12px;">Your ${end.toUpperCase()} monsters and cards can still earn.</p>
+  if (end !== "over") return openModal(`<div class="section-title">OUT OF MONEY ON ${gameState.difficulty.toUpperCase()}</div><p class="muted" style="margin-bottom:12px;">${gameState.ascensionPacks[end].length ? `An Ascension Pack waits for you on ${end.toUpperCase()}.` : `Your ${end.toUpperCase()} monsters and cards can still earn.`}</p>
     <button class="btn btn-gold" style="width:100%;min-height:44px;" onclick="executeSwitchDifficulty('${end}')">GO TO ${end.toUpperCase()}</button>`);
   const start = formatMoney(DEFAULT_STATE.bank);
+  const waiting = Object.keys({ ...rbLockedRuns(), ...rbLockedPacks() }).map((d) => d.toUpperCase()).join(" and ");
   const rescue = gameState.vault.some((p) => !p.isFainted && p.currentHp > 0 && rbCanTakeFromVault(p) && !rbIsHopeless([p]));
   openModal(`
     <div class="section-title" style="color:var(--crimson);">GAME OVER</div>
-    <p class="muted" style="margin-bottom:12px;line-height:1.45;">You can't buy another pack, and no monster you have can win.<br><br>This starts a <strong>new game</strong> on EASY at Tier 1 with ${start}. Your Dex, special cards found and cleared difficulties start over too.${gameState.vault.length ? `<br><br><strong>Your Vault is kept.</strong>` : ""}</p>
+    <p class="muted" style="margin-bottom:12px;line-height:1.45;">You can't buy another pack, and no monster you have can win.<br><br>This starts a <strong>new game</strong> on EASY at Tier 1 with ${start}. Your Dex, special cards found and cleared difficulties start over too.${gameState.vault.length ? `<br><br><strong>Your Vault is kept.</strong>` : ""}${waiting ? `<br><br><strong>Everything on ${waiting} is kept</strong> and waits until you unlock it.` : ""}</p>
     ${rescue ? `<button class="btn btn-iridescent" style="width:100%;min-height:44px;margin-bottom:8px;" onclick="gameState.activeTab='vault';closeModal();saveState();rbSafeRender();">USE A VAULT MONSTER</button>` : ""}
     <button class="btn btn-gold" style="width:100%;min-height:44px;" onclick="executeBankruptcyRestart()">RESTART WITH ${start}</button>
   `);
@@ -3126,7 +3343,16 @@ function executeBankruptcyRestart() {
   }
   const vault = structuredClone(gameState.vault || []);
   vault.forEach((p) => { p.currentHp = p.maxHp; p.isFainted = false; rbRestoreMonsterPpAndStatus(p); });
+  const runs = rbLockedRuns(), packs = rbLockedPacks(), old = gameState.extra && gameState.extra.growth && gameState.extra.growth.xp;
   rbStartNewGame(vault);
+  if (!Object.keys(runs).length && !Object.keys(packs).length) return;
+  gameState.runs = runs;
+  Object.assign(gameState.ascensionPacks, packs);
+  if (old && gameState.extra) { // the levels those monsters gained stay as well
+    const ids = Object.values(runs).flatMap((run) => [...run.team, ...run.storagePokemon]).map((p) => p.uid).filter((u) => Object.hasOwn(old, u));
+    if (ids.length) gameState.extra.growth = { xp: Object.fromEntries(ids.map((u) => [u, old[u]])) };
+  }
+  saveState();
 }
 
 // A reset the player asks for, at any time. It erases the vault too: keeping it would let a player reset for $25 again and again and store the gains.
@@ -3158,6 +3384,10 @@ function rbStartNewGame(vault) {
 }
 
 function rbCheckBankruptcy() {
+  if (gameState !== rbLockSeen) {
+    if (window.rbGuard && rbGuard.following) rbLockSeen = gameState; // another tab is playing this game: it decides
+    else setTimeout(rbSettleLock, 0);
+  }
   const old = document.getElementById("rb-broke-banner");
   if (old) old.remove();
   const end = rbDeadEnd();
@@ -3185,13 +3415,17 @@ function updateHUD() {
   document.getElementById("hud-diff").textContent = gameState.difficulty.toUpperCase();
   document.getElementById("hud-tier").textContent = gameState.currentTier;
   rbCheckBankruptcy();
+  rbVaultTourSoon();
 }
 
 // Another window may have been open when the player went bankrupt, so look again once it closes.
 function closeModal() {
+  if (rbVaultTourStays()) return;
   document.getElementById("modal-backdrop").classList.remove("open");
   showSpecial3D();
   setTimeout(rbCheckBankruptcy, 0);
+  if (gameState.vaultTour) rbVaultTourHold(); // a double tap must not go to another page before the tutorial opens
+  rbVaultTourSoon();
 }
 
 // ---- Team view (shows active battle lock + any legacy status pill) ----
@@ -3215,8 +3449,8 @@ function renderTeamView() {
             ${isStorage
               ? `<button class="btn-mini accent" ${inBattle ? "disabled" : ""} onclick="moveToTeam('${p.uid}')">TO TEAM</button>`
               : `<button class="btn-mini" ${inBattle ? "disabled" : ""} onclick="moveToStorage('${p.uid}')">STORE</button>`}
-            <button class="btn-mini warn" ${inBattle ? "disabled" : ""} onclick="depositToVault('${p.uid}',${isStorage})">VAULT ($10)</button>
-            <button class="btn-mini" ${canRevert ? "" : "disabled"} onclick="convertPokemonToBattleCard('${p.uid}',${isStorage})">TO B-CARD</button>
+            <button class="btn-mini warn" ${inBattle || !rbVaultOpen() ? "disabled" : ""} ${rbVaultOpen() ? "" : `aria-label="Vault, locked. ${rbVaultLockText()}"`} onclick="rbAskVault('${p.uid}',${isStorage})">${rbVaultOpen() ? `VAULT (${rbShortMoney(rbVaultFee())})` : "🔒 VAULT"}</button>
+            <button class="btn-mini" ${canRevert ? "" : "disabled"} onclick="rbOpenToBCards('${p.uid}','${isStorage ? "storagePokemon" : "team"}')">TO B-CARD</button>
           </div>
           <div class="rb-item-btns" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:4px;">
             ${(p.isFainted ? [["revive", "REVIVE", true], ["maxRevive", "MAX REV", true]]
@@ -3668,6 +3902,7 @@ function finishBattle(won, retreated = false, deferPresentation = false) {
   };
 
   if (outcome.won) {
+    if (rbVaultOpen()) gameState.vaultOpened = true; // before this win can add another Easy pack
     const count = Math.min(4, 1 + Math.floor(tier / 3));
     const maxPack = (DIFF_PACK_RULES[gameState.difficulty] || DIFF_PACK_RULES.easy).maxPack;
     const dropPackPrice = Math.min(maxPack, Math.max(1, tier * 0.5));
@@ -3772,7 +4007,7 @@ function renderBattleView() {
           const empty = m.currentPp <= 0;
           return `<button class="btn move-btn" ${empty || rbBattleBusy ? "disabled" : ""} onclick="playerBattleMove(${i})">
             <span style="font-size:0.8rem;">${m.name}</span>
-            <span style="font-size:0.62rem;color:${empty ? "var(--crimson)" : "var(--cyan)"};">${m.type} • ${m.currentPp}/${m.maxPp} PP${empty ? " (EMPTY)" : ""}</span>
+            <span style="font-size:0.62rem;color:${empty ? "var(--crimson)" : "var(--cyan)"};">${(window.rbTypeIcon ? rbTypeIcon(m.type, 14, "mvb") : "")}${m.type} • ${m.currentPp}/${m.maxPp} PP${empty ? " (EMPTY)" : ""}</span>
           </button>`;
         }).join("")}</div>`
       : `<button class="btn btn-sell" style="width:100%;min-height:44px;" ${lockedAttr} onclick="playerBattleMove(0)">STRUGGLE (All moves out of PP)</button>`;
@@ -3834,6 +4069,113 @@ renderShopView = function () {
   const html = rbBaseShopView(), ready = gameState.ascensionPacks[gameState.difficulty].length;
   return ready ? html.replace('<div class="pack-quick-strip">', (s) => `<button class="btn btn-gold rb-asc-btn" style="width:100%;" onclick="claimAscensionPack()">★ OPEN ASCENSION PACK${ready > 1 ? ` (${ready})` : ""} ★</button>` + s) : html;
 };
+
+// ---- Opening an Easy Ascension Pack unlocks Vault deposits for good (until a new game) ----
+// Set just before the pack is taken: claimAscensionPack saves the pack, the card and this together.
+const rbBaseClaimPack = claimAscensionPack;
+claimAscensionPack = function () {
+  const easy = gameState.difficulty === "easy" && gameState.ascensionPacks.easy.length > 0, first = easy && gameState.vaultOpened !== true && !rbVaultOpen();
+  const had = new Set(gameState.rippedCards.map((c) => c.uid));
+  if (easy) gameState.vaultOpened = true;
+  if (first) gameState.vaultTour = {}; // in the same save as the pack, so a closed page still gets the tutorial
+  rbBaseClaimPack();
+  const card = first && gameState.rippedCards.find((c) => !had.has(c.uid));
+  if (card) { gameState.vaultTour.card = card.uid; saveState(); }
+};
+
+// ---- Vault tutorial (owner, 2026-12-23): once per game, after the first Easy Ascension Pack; the last step offers to vault its card ----
+// gameState.vaultTour = { card: uid } waits from the opening until the tutorial is finished or skipped, also over a reload. Saves without it never show it.
+var rbVaultTourTimer = 0, rbVaultTourAsked = null; // var: updateHUD and closeModal can run before this line
+
+function rbVaultTourSoon() { // looks again until nothing else is on screen
+  clearTimeout(rbVaultTourTimer);
+  if (gameState.vaultTour) rbVaultTourTimer = setTimeout(() => { if (rbVaultTourQuiet()) rbVaultTourShow(0); else rbVaultTourTimer = setTimeout(rbVaultTourSoon, 400); }, 0);
+}
+
+function rbVaultTourQuiet() {
+  return Boolean(gameState.vaultTour) && rbVaultOpen() && !document.getElementById("modal-backdrop").classList.contains("open")
+    && !activeBattle && !rbBattleBusy && !rbDisplay && !packRipState && !fusionAnimState && !document.querySelector("#screen .rbm-grid")
+    && !(window.rbGuard && rbGuard.following) && !rbDeadEnd();
+}
+
+function rbVaultTourHold() { for (const id of ["screen", "nav-bar"]) rbHoldTaps(document.getElementById(id)); } // the buttons stand where the tabs are
+
+function rbVaultTourStays() { // a stray tap beside the window does not close it: that is what SKIP is for
+  const e = window.event;
+  return Boolean(e && e.type === "click" && e.target && e.target.id === "modal-backdrop") && Boolean(gameState.vaultTour && document.getElementById("rb-vault-tour"));
+}
+
+function rbVaultTourCard() {
+  const uid = gameState.vaultTour && gameState.vaultTour.card;
+  return uid && gameState.rippedCards.find((c) => c.uid === uid) || null; // null: sold, fused or already on the team
+}
+
+function rbVaultTourMonster(card) { // what the card would become, null when it can't
+  try { return card.originPool === "ripped" ? calculatePokemonFromCard(card) : null; } catch (_) { return null; }
+}
+
+function rbVaultTourEndsGame(card) { // true when the player could not go on without this card and the money
+  const bank = gameState.bank, cards = gameState.rippedCards;
+  gameState.bank = bank - rbVaultFee(); gameState.rippedCards = cards.filter((c) => c !== card);
+  try { return Boolean(rbDeadEnd()); } finally { gameState.bank = bank; gameState.rippedCards = cards; }
+}
+
+function rbVaultTourShow(step) {
+  if (!gameState.vaultTour) return;
+  const strong = (t, id = "") => `<strong${id ? ` id="${id}"` : ""} style="color:var(--gold);">${t}</strong>`, unit = (DIFF_PACK_RULES[gameState.difficulty] || DIFF_PACK_RULES.easy).maxPack;
+  const pages = [
+    ["VAULT UNLOCKED!", "A safe for your best monsters. They survive GAME OVER and come back healed."],
+    ["TAKE THEM WITH YOU", "Use a vaulted monster on the difficulty where you first vaulted it, or a harder one. So it can come along to NORMAL.<br><br>Taking out is free."],
+    ["WHAT IT COSTS", `The next one costs ${strong(formatMoney(rbVaultFee()))} on ${gameState.difficulty.toUpperCase()}. Each one inside adds ${formatMoney(unit)}, and harder difficulties cost more.<br><br>Find it here: the VAULT tab, and the VAULT button on TEAM.`],
+  ];
+  const card = rbVaultTourCard(), last = pages.length - (card ? 0 : 1), n = Math.max(0, Math.min(step, last)), count = `<span class="muted" style="margin-left:10px;">${n + 1}/${last + 1}</span>`;
+  const wide = (label) => `<button class="btn btn-gold" style="min-height:44px;grid-column:1/-1;" onclick="rbVaultTourEnd()">${label}</button>`;
+  let title, body, buttons;
+  rbVaultTourAsked = null;
+  if (n < pages.length) {
+    [title, body] = pages[n];
+    body = `<p style="margin-bottom:14px;line-height:1.5;">${body}</p>`;
+    buttons = n === last ? wide("GOT IT") : `<button class="btn" style="min-height:44px;" onclick="rbVaultTourEnd()">SKIP</button><button class="btn btn-gold" style="min-height:44px;" onclick="rbVaultTourShow(${n + 1})">NEXT</button>`;
+  } else {
+    const fee = rbVaultFee(), p = rbVaultTourMonster(card), later = "tap TO TEAM on the card in RIPPED, then VAULT on TEAM.";
+    const no = !p ? "This card can't become a monster." : gameState.bank < fee ? `You need ${formatMoney(fee)}; you have ${formatMoney(gameState.bank)}.` : rbVaultRefusal() || (rbVaultTourEndsGame(card) ? "Not now: you need this card or the money to go on playing." : "");
+    title = no ? "YOUR NEW CARD" : `PUT ${card.name.toUpperCase()} IN THE VAULT NOW?`;
+    body = `<div class="rb-tour-card" style="display:flex;justify-content:center;zoom:${card.special ? 0.5 : 0.7};margin:16px 0 12px;">${renderCardSlabHTML(card)}</div>
+      <p style="margin-bottom:8px;font-family:var(--font-head);font-weight:700;">${card.name} <span style="color:var(--emerald);">${formatMoney(card.value)}</span></p>
+      <p style="margin-bottom:12px;line-height:1.45;">${no ? strong(no, "rb-tour-no") : `Costs ${strong(formatMoney(fee), "rb-tour-price")}. The card becomes a monster (Lv.${p.level}) and can't go back to RIPPED.`}${p ? `<br><span class="muted">${no ? "Later" : "Or later"}: ${later}</span>` : ""}</p>`;
+    buttons = no ? wide("GOT IT") : `<button class="btn" style="min-height:44px;" onclick="rbVaultTourEnd()">NOT NOW</button><button class="btn btn-gold" style="min-height:44px;" onclick="rbVaultTourYes()">YES, VAULT IT</button>`;
+    if (!no) rbVaultTourAsked = { uid: card.uid, fee };
+  }
+  openModal(`<div id="rb-vault-tour"><div class="section-title"><span>${title}</span>${count}</div>${body}<div id="rb-tour-row" style="display:grid;grid-template-columns:1fr 1.6fr;gap:8px;">${buttons}</div></div>`);
+  rbHoldTaps(document.getElementById("rb-tour-row"));
+}
+
+function rbVaultTourEnd() { // finished, skipped or NOT NOW: the card stays where it is
+  if (!gameState.vaultTour) return;
+  delete gameState.vaultTour;
+  rbVaultTourAsked = null;
+  closeModal();
+  rbVaultTourHold();
+  saveState();
+}
+
+// Card to monster to Vault with one price and one save: the first half is not saved, drawn or announced by itself.
+function rbVaultTourYes() {
+  const a = rbVaultTourAsked, card = rbVaultTourCard();
+  rbVaultTourAsked = null; // a second tap finds nothing
+  if (!a) return;
+  if (activeBattle || rbBattleBusy || !card || card.uid !== a.uid || rbVaultRefusal() || a.fee !== rbVaultFee() || !rbVaultTourMonster(card)) return rbVaultTourShow(9); // something changed: ask again with what is true now
+  const real = { save: saveState, toast: showToast, sfx: playSfx, draw: rbSafeRender };
+  saveState = showToast = playSfx = rbSafeRender = () => {};
+  try { convertCardToPokemon(card.uid); } finally { saveState = real.save; showToast = real.toast; playSfx = real.sfx; rbSafeRender = real.draw; }
+  const mine = (p) => p.sourceCard === card, stored = gameState.storagePokemon.some(mine), p = (stored ? gameState.storagePokemon : gameState.team).find(mine); // a full team sends it to Storage first
+  if (!p) return rbVaultTourShow(9);
+  delete gameState.vaultTour;
+  closeModal();
+  rbVaultTourHold();
+  depositToVault(p.uid, stored);
+}
+rbVaultTourSoon();
 
 // ---- Resume any unfinished battle immediately on page load ----
 rbRestoreSavedBattle(true);
@@ -3999,7 +4341,8 @@ rbRestoreSavedBattle(true);
   .rbx-card .hp { margin-left: auto; font-weight: 800; font-size: 1.65em; white-space: nowrap; } .rbx-card .hp small { font-size: .58em; margin-right: .15em; }
   .rbx-card .orb { width: 2.1em; height: 2.1em; flex: none; border-radius: 50%; display: grid; place-items: center;
     background: radial-gradient(circle at 35% 28%, var(--o1), var(--o2) 55%, var(--o3)); box-shadow: 0 0 0 .14em #fff3dc, 0 0 0 .26em rgba(30,12,8,.85); }
-  .rbx-card .orb svg { width: 70%; height: 70%; fill: #fff3dc; }
+  .rbx-card .orb svg { width: 70%; height: 70%; fill: #fff3dc;  position: relative; }
+  .rbx-card .orb { position: relative; } .rbx-card .orb::before { content: ""; position: absolute; left: 16%; top: 9%; width: 56%; height: 28%; border-radius: 50%; background: rgba(255,255,255,.3); }
   .rbx-card.full .name, .rbx-card.full .hp { color: #fff; text-shadow: 0 0 .12em #1a0d08, 0 0 .12em #1a0d08, 0 0 .2em #1a0d08, 0 .08em .3em #1a0d08; }
   .rbx-card .moves { position: relative; z-index: 6; flex: 1; display: flex; flex-direction: column; justify-content: center; gap: .5em; }
   .rbx-card .mv { display: flex; align-items: center; gap: .6em; } .rbx-card .mv .orb { font-size: .85em; }
@@ -4313,7 +4656,7 @@ rbRestoreSavedBattle(true);
   const pad3 = (n) => String(n == null ? "" : n).padStart(3, "0");
   function orb(type) {
     const p = TYPE_PALETTE[type] || TYPE_PALETTE.Normal;
-    return `<span class="orb" style="--o1:${p.glow};--o2:${p.bg2};--o3:${p.bg1}">${ORB_SVG}</span>`;
+    return `<span class="orb" style="--o1:${p.glow};--o2:${p.bg2};--o3:${p.bg1}">${window.rbTypeGlyph ? window.rbTypeGlyph(type) : ORB_SVG}</span>`;
   }
   function weakRes(type) {
     const weak = [], res = [];
@@ -4830,6 +5173,44 @@ rbRestoreSavedBattle(true);
     requestAnimationFrame(loop);
   }
   new MutationObserver(() => { document.querySelectorAll("[data-rbx-handle]").forEach(initHandle); }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+</script>
+<script id="rb-type-icons">// Type emblems (owner, 2026-12-21): every type has its own picture, in place of the one lightning bolt.
+// Each glyph is drawn white on the type's colored disc, in a 24 x 24 box, bold enough to read at 16 px.
+(() => {
+  const C = "#fff3dc", D = "rgba(40,14,8,0.42)";
+  const line = (d, w = 2.4) => `<path d="${d}" fill="none" stroke="${C}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  const G = {
+    Fire: `<path d="M12.6 2.2c.6 3.4 3 5 4.4 7.6 1.9 3.5.9 8.6-3.6 10.5-4.6 1.9-9.4-1.2-9.4-6 0-2.7 1.4-4.6 3-5.9-.2 2 .5 3.6 1.9 4.2-.8-4 1.4-7.6 3.7-10.4z"/><path fill="${D}" d="M12.2 12.4c1.9 1.6 3.4 3.3 2.6 5.3-.6 1.6-2.4 2.3-3.9 1.7-1.6-.6-2.1-2.4-1.3-3.9.3 1 .9 1.4 1.5 1.4-.4-1.6.1-3.2 1.1-4.5z"/>`,
+    Water: `<path d="M12 2.2C9.2 6.6 5.6 10.4 5.6 14.6a6.4 6.4 0 0 0 12.8 0c0-4.2-3.6-8-6.4-12.4z"/><path fill="${D}" d="M8.6 14.2c0 2.3 1.5 4 3.5 4.4l-.2 1.6c-2.9-.5-4.9-2.9-4.9-6z"/>`,
+    Grass: `<path d="M19.6 3.4C11 3.2 4.6 7.6 4.6 14.6c0 1.6.4 3.1 1.1 4.4 1.2-4.2 4.2-7.6 8.4-9.8-3.2 2.8-5.4 6-6.4 9.9 1.3.6 2.7.9 4.1.9 6.6 0 9.6-6.6 7.8-16.6z"/>`,
+    Electric: `<path d="M13.8 1.8 4.6 13.6h6.2L9.2 22.2l10.2-12.6h-6.3z"/>`,
+    Fighting: `<path d="M5.2 9.4a2.1 2.1 0 0 1 4.2 0 2.1 2.1 0 0 1 4.2 0 2.1 2.1 0 0 1 4.2 0V8.8a2.1 2.1 0 0 1 3.4 1.6v4.4c0 4-3.2 7-7.2 7h-1.8c-3.9 0-7-3.1-7-7z"/>${line("M9.4 9.6v3.2M13.6 9.6v3.2M17.8 9.6v3.2", 1.3).replace(C, D)}<path fill="${D}" d="M6.6 14.2h5.8a1.7 1.7 0 0 1 0 3.4H8.2z"/>`,
+    Rock: `<path d="M8.2 3.6h7.4l5.4 6.2-2.4 9.8H6.2L3 11.6z"/><path fill="${D}" d="M9.6 8.2h4.8l2.6 3.2-1.4 4.6H8.8l-1.8-3.8z"/>`,
+    Ground: `<path d="M1.8 19.6 8.2 9.2l3 4.6 4.2-8.6 6.8 14.4z"/><path fill="${D}" d="M15.4 5.2 13.8 8.6l1.6-.8 1.4 1.4z"/>`,
+    Ice: line("M12 2.8v18.4M4 7.4l16 9.2M4 16.6l16-9.2M9.6 3.8 12 6.4l2.4-2.6M9.6 20.2 12 17.6l2.4 2.6M3.6 10.6l3.4-.8-1-3.4M20.4 13.4l-3.4.8 1 3.4M3.6 13.4l3.4.8-1 3.4M20.4 10.6l-3.4-.8 1-3.4", 2.1),
+    Poison: `<circle cx="10" cy="14.6" r="5.6"/><circle cx="17.2" cy="8.4" r="3.2"/><circle cx="9.4" cy="5" r="2.2"/><circle fill="${D}" cx="8.2" cy="13" r="1.7"/>`,
+    Flying: `<path d="M2.2 17.4c1.6-6 5.6-10.6 11-12.4 2.4-.8 5-.9 8.4-.6-1 1.6-2.4 2.6-4 3.2 1.4.2 2.6.6 3.6 1.4-1.4 1.4-3 2-4.8 2.2 1.2.4 2.2 1.2 2.8 2.2-1.8.8-3.6 1-5.4.6 1 .6 1.6 1.4 2 2.4-4.6 1.4-9.2.8-13.6 1z"/>`,
+    Psychic: `<path fill-rule="evenodd" d="M1.6 12c3-5 6.6-7.4 10.4-7.4S19.4 7 22.4 12c-3 5-6.6 7.4-10.4 7.4S4.6 17 1.6 12zm10.4 4.6a4.6 4.6 0 1 0 0-9.2 4.6 4.6 0 0 0 0 9.2z"/><circle cx="12" cy="12" r="2.4"/>`,
+    Bug: `<ellipse cx="12" cy="14.4" rx="5.6" ry="6.6"/><circle cx="12" cy="6.4" r="2.8"/>${line("M10.6 4.4 8 1.8M13.4 4.4 16 1.8M6.6 11.6 3 10M6.4 15.6H2.6M7 19 3.8 21M17.4 11.6 21 10M17.6 15.6h3.8M17 19l3.2 2", 1.7)}${line("M12 9.4v11.4", 1.2).replace(C, D)}`,
+    Ghost: `<path fill-rule="evenodd" d="M12 2.4a7.4 7.4 0 0 0-7.4 7.4v11.6l2.5-2.2 2.4 2.2 2.5-2.2 2.5 2.2 2.4-2.2 2.5 2.2V9.8A7.4 7.4 0 0 0 12 2.4zM9 11.6a1.7 2.1 0 1 0 0-4.2 1.7 2.1 0 0 0 0 4.2zm6 0a1.7 2.1 0 1 0 0-4.2 1.7 2.1 0 0 0 0 4.2z"/>`,
+    Dragon: `<path d="M12 21.6 8 16.8 3 17.6l2.6-4.4L2.2 7.4l5.8 1.4L9.2 2.6 12 7l2.8-4.4 1.2 6.2 5.8-1.4-3.4 5.8 2.6 4.4-5-.8z"/><path fill="${D}" d="M12 10.4l2.2 3.4-2.2 3.4-2.2-3.4z"/>`,
+    Normal: `<path d="M12 2.6l2.8 6.6 6.6 2.8-6.6 2.8-2.8 6.6-2.8-6.6L2.6 12l6.6-2.8z"/>`,
+  };
+  // The glyph alone, for a disc that is drawn by CSS (the card faces).
+  window.rbTypeGlyph = (type) => `<svg viewBox="0 0 24 24" aria-hidden="true" fill="${C}">${G[type] || G.Normal}</svg>`;
+  // A whole emblem: glossy beveled disc in the type's colors with the glyph, for anywhere outside the card faces.
+  let n = 0;
+  window.rbTypeIcon = (type, size = 20, cls = "") => {
+    const p = (typeof TYPE_PALETTE !== "undefined" && TYPE_PALETTE[type]) || { bg1: "#222433", bg2: "#626980", glow: "#d4dcff" }, id = "rbt" + n++;
+    return `<svg class="rb-type-ico ${cls}" width="${size}" height="${size}" viewBox="0 0 32 32" role="img" aria-label="${type in G ? type : "Normal"}"><defs><radialGradient id="${id}" cx="35%" cy="28%" r="80%"><stop offset="0" stop-color="${p.glow}"/><stop offset=".55" stop-color="${p.bg2}"/><stop offset="1" stop-color="${p.bg1}"/></radialGradient></defs>`
+      + `<circle cx="16" cy="16" r="15.2" fill="rgba(30,12,8,.85)"/><circle cx="16" cy="16" r="14" fill="${C}"/><circle cx="16" cy="16" r="12.6" fill="url(#${id})"/>`
+      + `<ellipse cx="13" cy="9.6" rx="7.4" ry="3.6" fill="#fff" opacity=".28"/><g transform="translate(6.2 6.2) scale(.816)" fill="${C}">${G[type] || G.Normal}</g></svg>`;
+  };
+  window.RB_TYPE_GLYPHS = G;
+  const css = document.createElement("style");
+  css.textContent = ".rb-type-ico { display: inline-block; vertical-align: -0.22em; flex: none; } .move-btn .rb-type-ico { margin-right: 4px; } .card-moves-strip .rb-type-ico { margin-right: 2px; }";
+  document.head.appendChild(css);
 })();
 </script>
 <script id="rb-odds">
@@ -5566,7 +5947,7 @@ rbRestoreSavedBattle(true);
     const bar = document.querySelector(".brand-bar");
     if (!bar) return;
     let b = document.getElementById("rbf-more");
-    if (!b) { b = document.createElement("button"); b.id = "rbf-more"; b.setAttribute("aria-label", "More"); b.onclick = () => { if (!packRipState && !fusionAnimState) { playSfx("click"); openHub(); } }; bar.appendChild(b); }
+    if (!b) { b = document.createElement("button"); b.id = "rbf-more"; b.setAttribute("aria-label", "More"); b.onclick = () => { if (!packRipState && !fusionAnimState) { playSfx("click"); openHub(); } else if (window.rbSettings) { playSfx("click"); rbSettings.open(); } }; /* a card on its way: only the settings, with RESTART GAME */ bar.appendChild(b); }
     const dot = hubs.some((h) => on(h.id) && h.badge && guard(h.id, h.badge, []));
     b.innerHTML = `<span aria-hidden="true">☰</span>${dot ? `<i class="rbf-dot"></i>` : ""}`;
   }
@@ -7439,7 +7820,9 @@ rbRestoreSavedBattle(true);
 
   // ---------- toast: sits on the logo, where there is nothing to tap; one at a time ----------
   let queue = [], showing = false, waiting = 0;
-  const busy = () => showing || (packRipState && packRipState.phase === "tearing") || (fusionAnimState && fusionAnimState.phase !== "revealed") || rbBattleBusy || document.getElementById("modal-backdrop").classList.contains("open");
+  const baseNew = rbStartNewGame;
+  rbStartNewGame = function (...a) { queue = []; document.querySelectorAll(".rbt-toast").forEach((el) => el.remove()); return baseNew.apply(this, a); }; // the erased game's titles are not announced in the new one
+  const busy = () => showing || Boolean(gameState.vaultTour && rbVaultOpen()) /* the Vault tutorial goes first */ || (packRipState && packRipState.phase === "tearing") || (fusionAnimState && fusionAnimState.phase !== "revealed") || rbBattleBusy || document.getElementById("modal-backdrop").classList.contains("open");
   function flush() {
     clearTimeout(waiting);
     if (!rbFx.on(ID)) queue = [];
@@ -8181,6 +8564,9 @@ rbRestoreSavedBattle(true);
     if (!CHECKPOINT_TIERS.includes(o.tier)) return;
     const top = o.tier === MAX_TIERS; if (top && !canSkip()) return;
     last.insertAdjacentHTML("beforebegin", `<button class="btn ${top ? "btn-gold" : ""} rba-btn" ${standing() && (!top || gameState.bank >= price()) ? "" : "disabled"} onclick="${top ? "rbAgain.ask()" : `rbAgain.play(${o.tier})`}">PLAY TIER ${o.tier} AGAIN${top ? ` (${formatMoney(price())})` : ""}</button>`);
+    // PLAY AGAIN and DONE stay in view together at the bottom of the window, however many cards are above (owner, 2026-12-21)
+    const foot = document.createElement("div"); foot.className = "rba-foot";
+    const play = last.previousElementSibling; last.before(foot); foot.append(play, last);
   };
 
   // ---------- slabs: a graded card is always in its slab, special cards too (owner, 2026-12-21) ----------
@@ -8217,6 +8603,17 @@ rbRestoreSavedBattle(true);
   const basePool = renderCardPoolView;
   renderCardPoolView = function (pool) {
     const html = basePool.apply(this, arguments);
+    if (html.indexOf("fusion-ritual-stage") >= 0 && fusionAnimState && fusionAnimState.inputs) { // fusion ring: graded cards spin in their slabs
+      try {
+        const t = document.createElement("template"); t.innerHTML = html; let n = 0;
+        t.content.querySelectorAll(".orbit-card").forEach((o, i) => {
+          const c = fusionAnimState.inputs[i]; if (!c || (c.grade || "RAW") === "RAW") return; n++;
+          o.classList.add("rbx-mini", "slabbed", "rba-oslab");
+          o.innerHTML = `<div class="rbx-slabfit"><div class="rbx-slabin">${slabHTML(c)}</div></div>`;
+        });
+        return n ? t.innerHTML : html;
+      } catch (_) { return html; }
+    }
     if (html.indexOf("toggleSelectCard") < 0) return html;
     try {
       const t = document.createElement("template"); t.innerHTML = html; let n = 0;
@@ -8237,8 +8634,10 @@ rbRestoreSavedBattle(true);
   .rba-sslab { margin: 0 auto 10px; width: min(100%, 300px); } .rba-sslab .rbx-window, .rba-sslab .rbx-holo { overflow: visible; } .rba-sslab .ssr-slot { margin: -6% -9%; width: 118%; } .rba-sslab .rbx-holo { background: rgba(6,10,24,0.92) !important; } .rba-sslab .rbx-shine { display: none; }
   .rba-spface { padding: 0 !important; overflow: hidden; aspect-ratio: 63 / 88; } .rba-spface img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .inv-art-thumb.rba-spraw { aspect-ratio: 63 / 88; height: auto; } .inv-art-thumb.rba-spraw img { width: 100%; height: 100%; object-fit: contain; }
+  .orbit-card.rba-oslab { width: 46px; height: 74px; margin: -37px 0 0 -23px; border: 0; border-radius: 0; overflow: visible; }
   .rba-added { font-family: var(--font-head); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--emerald); margin-bottom: 6px; }
   .rba-run { margin: 2px 0 10px; padding: 9px 10px; border-radius: 12px; background: rgba(46,229,157,0.1); border: 1px solid rgba(46,229,157,0.35); font-size: 0.9rem; } .rba-run b { color: var(--gold); }
+  .rba-foot { position: sticky; bottom: 0; z-index: 5; display: grid; gap: 8px; padding: 8px 0 2px; background: linear-gradient(180deg, rgba(10,18,44,0), rgba(10,18,44,0.96) 26%); } .rba-foot .rba-btn { margin-bottom: 0; } .rba-foot > .btn { width: 100%; min-height: 48px; }
   .rba-btn { width: 100%; min-height: 48px; margin-bottom: 8px; } .rba-btn:disabled { opacity: 0.45; }
   .rba-team { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 12px; } .rba-team span { display: block; min-width: 0; } .rba-team img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 9px; border: 1px solid rgba(255,255,255,0.28); display: block; }
   .rba-team .down img { opacity: 0.45; filter: grayscale(0.8); } .rba-team i { display: block; height: 5px; margin-top: 4px; border-radius: 9px; background: rgba(255,255,255,0.14); overflow: hidden; } .rba-team i b { display: block; height: 100%; background: linear-gradient(90deg, #2ee59d, #3bf0ff); }`;
@@ -8699,7 +9098,8 @@ rbRestoreSavedBattle(true);
       <h4>SOUND</h4>${flip("sound", "SOUND")}<div class="rbs-vols ${S.sound ? "" : "off"}">${VOLS.map(slider).join("")}</div>${flip("voices", "MONSTER VOICES")}<button class="btn rbs-wide" onclick="rbSettings.test()">HEAR ALL SOUNDS</button>
       <h4>GAME</h4>${pick("speed", "BATTLE SPEED", ["1×", "1.5×", "2×"])}${flip("fast", "FAST PACK OPENING")}${pick("ask", "ASK BEFORE SELLING", ["OFF", "RARE", "ALL"])}${flip("pops", "POP-UP MESSAGES")}
       <h4>LOOKS</h4>${flip("move", "MOVING EFFECTS")}${flip("fire", "FIREWORKS")}${flip("tilt", "CARD TILT")}${pick("text", "TEXT SIZE", ["NORMAL", "LARGE"])}${canBuzz ? flip("buzz", "VIBRATION") : ""}
-      <button class="btn rbs-wide" onclick="rbSettings.reset()">RESET SETTINGS</button></div>`);
+      <button class="btn rbs-wide" onclick="rbSettings.reset()">RESET SETTINGS</button>
+      <h4 class="rbs-far">NEW GAME</h4><button class="btn btn-sell rbs-wide" onclick="rbSettings.restart()">RESTART GAME</button></div>`);
   }
   const redraw = () => { const m = document.getElementById("modal-content"), sheet = m.closest(".modal-sheet") || m, y = [m.scrollTop, sheet.scrollTop], at = document.activeElement && document.activeElement.getAttribute("onclick"); open(); m.scrollTop = y[0]; sheet.scrollTop = y[1]; const b = at && [...m.querySelectorAll("button")].find((x) => x.getAttribute("onclick") === at); if (b) b.focus({ preventScroll: true }); };
   const store = () => { saveState(); redraw(); };
@@ -8716,6 +9116,10 @@ rbRestoreSavedBattle(true);
     flip(k) { if (typeof DEF[k] !== "boolean") return; put(k, !S[k]); if (k === "sound" && S.sound) sound("on"); store(); if (k === "move" || k === "tilt") renderActiveTab(); if (k === "voices" && S.voices) cry(pickRandom(MONSTER_DEX).id, {}, { at: 0.12 }); },
     pick(k, i) { if (!CHOICES[k] || CHOICES[k][i] === undefined) return; put(k, CHOICES[k][i]); store(); },
     reset() { S = { ...DEF }; const e = gameState.extra; if (e && e[ID]) delete e[ID]; apply(); store(); showToast("Settings are back to normal."); },
+    restart() { // the same question and the same new game as START OVER on DIFF (gameplay.js); works on every screen (owner, 2026-12-23)
+      confirmNewGame(); sound("open");
+      const row = document.querySelector("#modal-content .btn-sell").parentElement; row.style.pointerEvents = "none"; nativeTimer(() => { row.style.pointerEvents = ""; }, 500); // a double tap must not erase the game
+    },
     yes() { const go = then; then = null; closeModal(); if (go) { sure = true; try { go(); } finally { sure = false; } } },
     test() { openModal(`${head("ALL SOUNDS", true)}${TEST.map(([t, list], g) => `<div class="rbs"><h4>${t}</h4><div class="rbs-chips">${list.map(([n], i) => `<button onclick="rbSettings.hear(${g},${i})">${n}</button>`).join("")}</div></div>`).join("")}<div class="rbs"><h4>MONSTER VOICES</h4><div class="rbs-chips"><button onclick="rbSettings.voice(0)">SMALL</button><button onclick="rbSettings.voice(1)">MIDDLE</button><button onclick="rbSettings.voice(2)">LAST FORM</button><button onclick="rbSettings.voice(2,true)">BOSS</button></div></div><div class="rbs-foot"></div>`); },
     hear(g, i) { const [, n, arg] = TEST[g][1][i]; sound(n, arg); if (/burst/.test(n)) sound("launch", undefined, { v: 0.5 }); },
@@ -8736,7 +9140,7 @@ rbRestoreSavedBattle(true);
   .rbs-vols.off { opacity: 0.4; }
   .rbs-pick > div { flex: 1; display: flex; gap: 4px; min-width: 0; } .rbs-pick > div button, .rbs-chips button { min-height: 44px; border-radius: 11px; border: 1.5px solid rgba(120,190,255,0.4); background: rgba(14,22,46,0.92); color: #dbe7ff; font: 700 0.8rem var(--font-head); cursor: pointer; }
   .rbs-pick > div button { flex: 1; padding: 0 2px; min-width: 0; } .rbs-pick > div button.on { background: linear-gradient(180deg, #2cc3e0, #0e6f93); border-color: #8ff3ff; color: #fff; }
-  .rbs .rbs-flip { margin: 0 0 6px; } .rbs .rbs-wide { width: 100%; min-height: 46px; margin-top: 10px; } .rbs > .rbs-wide:last-child { margin-bottom: 56px; } .rbs-foot { height: 56px; }
+  .rbs .rbs-flip { margin: 0 0 6px; } .rbs .rbs-wide { width: 100%; min-height: 46px; margin-top: 10px; } .rbs > .rbs-wide:last-child { margin-bottom: 56px; } .rbs-foot { height: 56px; } .rbs h4.rbs-far { margin-top: 40px; padding-top: 14px; border-top: 1px solid rgba(120,190,255,0.25); }
   .rbs-chips { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; } .rbs-chips button { padding: 4px; overflow-wrap: anywhere; } .rbs-chips button:active { background: #0e6f93; }
   .rbs-two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .rbs-two .btn { min-height: 46px; }
   html.rbs-large { font-size: 112.5%; }
