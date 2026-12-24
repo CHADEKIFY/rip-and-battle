@@ -2013,7 +2013,7 @@
             <button class="btn btn-iridescent" style="width:100%;" onclick="closeModal()">COLLECT BATTLE CARDS</button>
           </div>
         `);
-      } else showToast("All Monsters fainted! Heal in TEAM or Reset in VAULT.", "err");
+      } else showToast("All Monsters fainted! Heal or revive in TEAM, or use SOFT-LOCK RESET on VAULT.", "err");
       saveState(); renderActiveTab();
     }
 
@@ -2644,7 +2644,7 @@ function rbShowBattleOutcome(outcome) {
       </div>
     `);
   } else {
-    showToast("All Monsters fainted! Heal in TEAM or Reset in VAULT.", "err");
+    showToast("All Monsters fainted! Heal or revive in TEAM, or use SOFT-LOCK RESET on VAULT.", "err");
   }
 }
 
@@ -7533,7 +7533,7 @@ rbRestoreSavedBattle(true);
 <script id="rb-fx-guide">// Tutorial (owner, 2026-12-23): a welcome card with START or SKIP, eight steps the player really does, and a closing card with the goal.
 // It starts by itself for a first-time player and after every new game (RESTART GAME, GAME OVER), and can be replayed from the menu.
 // A coach box above the screen says what to do and why, and a ring shows the real button. It never blocks a tap and covers nothing.
-// Saved in extra.guide: { run: 1, v: 2, hi: 1 = the welcome card is still to be answered, seen = steps after the first win that were read } or { done: 1 }.
+// Saved in extra.guide: { run: 1, v: 2, hi: 1 = the welcome card is still to be answered, seen = steps after the first win that were read, top = furthest step shown } or { done: 1 }.
 // v: 2 keeps out saves of the old five-step guide (run without v): games in progress never get the tutorial by themselves.
 (function () {
   "use strict";
@@ -7615,7 +7615,11 @@ rbRestoreSavedBattle(true);
     if (tour >= 0 && tourOf !== gameState) reset(); // another game was loaded
     document.querySelectorAll(".rbg-hit").forEach((e) => e.classList.remove("rbg-hit"));
     let bar = document.getElementById("rbg-bar");
-    const v = !rbFx.on(ID) || due() ? null : tour >= 0 ? shown() : running() ? now() : null;
+    let v = !rbFx.on(ID) || due() ? null : tour >= 0 ? shown() : running() ? now() : null;
+    if (v && tour < 0) { // the steps only go forward: once the team was built, a new pack does not bring "Keep or sell?" back (playtest, 2026-12-24)
+      const d = rbFx.edit(ID); if (v[0] > (d.top || 0)) d.top = v[0];
+      if (v[0] === 1 && d.top > 1) v = null;
+    }
     const toasts = document.getElementById("toast-wrap");
     if (!v) { if (bar) { bar.remove(); toasts.style.top = ""; } return; }
     const [i, text, hit, title] = v, screen = document.getElementById("screen"), pull = Boolean(at("shop") && (packRipState || pulled())), next = tour >= 0 || i >= PRIZE;
@@ -9359,7 +9363,14 @@ rbRestoreSavedBattle(true);
     const on = el.scrollHeight - el.scrollTop - el.clientHeight > 40 && !el.querySelector(".rip-stage, .rbm-all, .pulled-banner");
     arrow.classList.toggle("on", on);
     const rip = !open && el.querySelector(".pack-stage > .btn-iridescent"); // there it stands above the RIP button
-    if (on) arrow.style.bottom = `${Math.round(shell.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) + (rip ? rip.offsetHeight + 14 : 6)}px`;
+    if (!on) return;
+    arrow.style.bottom = `${Math.round(shell.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) + (rip ? rip.offsetHeight + 14 : 6)}px`;
+    // It never sits on a button or a switch (playtest, 2026-12-24): try the middle, then the sides; if every spot is taken, no arrow.
+    const sh = shell.getBoundingClientRect(), box = el.getBoundingClientRect(), y = sh.bottom - parseFloat(arrow.style.bottom) - 17;
+    const busy = (x) => [[0, 0], [-15, -15], [15, -15], [-15, 15], [15, 15]].some(([dx, dy]) => { const e = document.elementFromPoint(x + dx, y + dy); return Boolean(e && e.closest('button, a, input, select, textarea, label, [role="switch"], [role="button"], [onclick]:not(#modal-backdrop)')); });
+    const spot = [0.5, 0.06, 0.94].map((f) => box.left + Math.max(22, Math.min(box.width - 22, box.width * f))).find((x) => !busy(x));
+    if (spot === undefined) { arrow.classList.remove("on"); return; }
+    arrow.style.left = `${Math.round(spot - sh.left)}px`;
   }
   const soon = () => { if (!queued) { queued = true; requestAnimationFrame(look); } };
   shell.addEventListener("scroll", soon, { capture: true, passive: true });
@@ -9501,10 +9512,13 @@ rbRestoreSavedBattle(true);
   const canSkip = () => !rbSkipLock(MAX_TIERS) && gameState.climbTier < MAX_TIERS - 1;
   const standing = () => gameState.team.some((p) => !p.isFainted);
   let lost = null; // { tier, difficulty } of the window that is open
+  // RETRY also stays on the BATTLE page after the window is closed or the page reloads, until the next fight starts (playtest, 2026-12-24). Saved in extra.retry.
+  const kept = () => { const r = gameState.extra && gameState.extra.retry; return r && r.d === gameState.difficulty && Number.isInteger(r.tier) ? r : null; };
+  const keep = (r) => { if (!gameState.extra) return; if (r) gameState.extra.retry = r; else delete gameState.extra.retry; };
   // Cards and money are added (and saved) the moment a fight is won. Pressing PLAY AGAIN keeps a running total of that run (owner, 2026-12-21).
   let at = null, run = null, armed = false;
   const baseStart = startBattle;
-  startBattle = function (...a) { if (armed && run && run.left != null) run.cards += Math.max(0, gameState.battleCards.length - run.left); at = { bank: gameState.bank, cards: gameState.battleCards.length }; return baseStart.apply(this, a); };
+  startBattle = function (...a) { keep(null); if (armed && run && run.left != null) run.cards += Math.max(0, gameState.battleCards.length - run.left); at = { bank: gameState.bank, cards: gameState.battleCards.length }; return baseStart.apply(this, a); };
 
   window.rbAgain = {
     play(tier) { if (!ready() || !CHECKPOINT_TIERS.includes(tier)) return; closeModal(); armed = true; gameState.activeTab = "battle"; startBattle(tier); },
@@ -9518,7 +9532,7 @@ rbRestoreSavedBattle(true);
       if (!standing()) return showToast("No monster can fight. Heal in TEAM first.", "err"); // never take the money for a fight that cannot start
       buyTierSkip(); if (gameState.climbTier === MAX_TIERS - 1 && gameState.climbSkipped) { armed = true; gameState.activeTab = "battle"; startBattle(MAX_TIERS); }
     },
-    retry() { const l = lost; if (!l || !ready() || !standing() || l.d !== gameState.difficulty) return; closeModal(); gameState.activeTab = "battle"; startBattle(l.tier); },
+    retry() { const l = lost || kept(); if (!l || !ready() || !standing() || l.d !== gameState.difficulty) return; closeModal(); gameState.activeTab = "battle"; startBattle(l.tier); },
     use(kind) { rbForAll(kind, false); if (lost) windowLost(); },
   };
 
@@ -9529,8 +9543,20 @@ rbRestoreSavedBattle(true);
       <button class="btn btn-iridescent rba-btn" ${standing() ? "" : "disabled"} onclick="rbAgain.retry()">RETRY TIER ${lost.tier}</button><div class="rbs-foot"></div>`);
   }
   const baseClose = closeModal;
-  closeModal = function (...a) { lost = null; return baseClose.apply(this, a); };
+  closeModal = function (...a) {
+    lost = null; const r = baseClose.apply(this, a);
+    if (kept() && gameState.activeTab === "battle" && !activeBattle && !document.querySelector("#screen .rba-retry")) renderActiveTab(); // the RETRY under the window shows at once
+    return r;
+  };
 
+  const baseTab = renderActiveTab;
+  renderActiveTab = function (...a) {
+    const r = baseTab.apply(this, a), k = kept(), screen = document.getElementById("screen");
+    if (k && gameState.activeTab === "battle" && !activeBattle && screen && !screen.querySelector(".rba-retry")) {
+      screen.insertAdjacentHTML("afterbegin", `<div class="rba-retry"><button class="btn btn-iridescent rba-btn" ${standing() ? "" : "disabled"} onclick="rbAgain.retry()">RETRY TIER ${k.tier}</button>${standing() ? "" : '<p class="muted">No monster can fight. Heal or revive in TEAM first.</p>'}</div>`);
+    }
+    return r;
+  };
   const baseOutcome = rbShowBattleOutcome;
   rbShowBattleOutcome = function (o) {
     const fresh = o && !o.shown && !o.challenge && !o.isRetreat && Number.isInteger(o.tier); baseOutcome.apply(this, arguments);
@@ -9539,7 +9565,7 @@ rbRestoreSavedBattle(true);
     if (!o.won) {
       run = null; // with no way to go on, the GAME OVER window comes instead
       if (rbDeadEnd()) return;
-      lost = { tier: o.tier, d: gameState.difficulty }; windowLost(); return;
+      lost = { tier: o.tier, d: gameState.difficulty }; keep({ ...lost }); saveState(); windowLost(); return;
     }
     const last = document.querySelector("#modal-content .pulled-banner ~ .btn-iridescent:last-child"); if (!last) return;
     const got = at ? { cards: Math.max(0, gameState.battleCards.length - at.cards), money: gameState.bank - at.bank } : { cards: 0, money: 0 };
@@ -9631,6 +9657,7 @@ rbRestoreSavedBattle(true);
   .rba-added { font-family: var(--font-head); font-size: 0.78rem; letter-spacing: 0.06em; color: var(--emerald); margin-bottom: 6px; }
   .rba-run { margin: 2px 0 10px; padding: 9px 10px; border-radius: 12px; background: rgba(46,229,157,0.1); border: 1px solid rgba(46,229,157,0.35); font-size: 0.9rem; } .rba-run b { color: var(--gold); }
   .rba-foot { position: sticky; bottom: 0; z-index: 5; display: grid; gap: 8px; padding: 8px 0 2px; background: linear-gradient(180deg, rgba(10,18,44,0), rgba(10,18,44,0.96) 26%); } .rba-foot .rba-btn { margin-bottom: 0; } .rba-foot > .btn { width: 100%; min-height: 48px; }
+  .rba-retry { margin-bottom: 10px; } .rba-retry p { margin: 4px 0 0; font-size: 0.85rem; text-align: center; }
   .rba-btn { width: 100%; min-height: 48px; margin-bottom: 8px; } .rba-btn:disabled { opacity: 0.45; }
   .rba-team { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; margin-bottom: 12px; } .rba-team span { display: block; min-width: 0; } .rba-team img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 9px; border: 1px solid rgba(255,255,255,0.28); display: block; }
   .rba-team .down img { opacity: 0.45; filter: grayscale(0.8); } .rba-team i { display: block; height: 5px; margin-top: 4px; border-radius: 9px; background: rgba(255,255,255,0.14); overflow: hidden; } .rba-team i b { display: block; height: 100%; background: linear-gradient(90deg, #2ee59d, #3bf0ff); }`;
