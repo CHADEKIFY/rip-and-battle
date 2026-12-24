@@ -7530,94 +7530,199 @@ rbRestoreSavedBattle(true);
   if (sync()) saveState();
 })();
 </script>
-<script id="rb-fx-guide">// Player guide: five tiny steps for a brand-new save. A slim bar on top of the screen and a ring round the real button; it never blocks a tap.
+<script id="rb-fx-guide">// Tutorial (owner, 2026-12-23): a welcome card with START or SKIP, eight steps the player really does, and a closing card with the goal.
+// It starts by itself for a first-time player and after every new game (RESTART GAME, GAME OVER), and can be replayed from the menu.
+// A coach box above the screen says what to do and why, and a ring shows the real button. It never blocks a tap and covers nothing.
+// Saved in extra.guide: { run: 1, v: 2, hi: 1 = the welcome card is still to be answered, seen = steps after the first win that were read } or { done: 1 }.
+// v: 2 keeps out saves of the old five-step guide (run without v): games in progress never get the tutorial by themselves.
 (function () {
   "use strict";
-  const ID = "guide", TUNE = { climbDone: 2 }; // the guide also ends by itself after this many tiers
+  const ID = "guide", TUNE = { climbDone: 2 }; // after this many tiers only the closing card is left
   (rbFx.tune = rbFx.tune || {})[ID] = TUNE;
-  const STEPS = ["Open a pack", "Keep a card", "Make a team", "Win a fight", "Climb to Tier 10"];
-  const TABS = ["shop", "shop", "ripped", "battle", "battle"]; // where a replay shows each step
-  let tour = -1, lastKey = ""; // tour = step of a replay, which is not saved
+  const TITLES = ["Rip a pack", "Keep or sell?", "Build your team", "Start a fight", "Pick a move", "PP and items", "Your prize", "Climb higher"];
+  const PRIZE = 6, LAST = TITLES.length - 1;
+  let tour = -1, tourOf = null, lastKey = "", timer = 0; // tour = step of a replay, which is not saved
 
-  rbFx.define({ id: ID, name: "Player guide", about: "Five small steps for a new player.", onToggle: () => { tour = -1; begin(); draw(); } });
+  rbFx.define({ id: ID, name: "Tutorial", about: "Shows new players how to play.", onToggle: () => { reset(); begin(); draw(); soon(); } });
 
   const empty = (k) => !(gameState[k] || []).length;
-  const fresh = () => gameState.bank === DEFAULT_STATE.bank && gameState.difficulty === DEFAULT_STATE.difficulty && gameState.currentTier === 1 && gameState.climbTier === 0 && !activeBattle && !gameState.savedBattle
-    && ["rippedCards", "battleCards", "team", "storagePokemon", "vault", "seenDexIds", "beatenDifficulties", "specialFound"].every(empty) && !Object.values(gameState.ascensionPacks || {}).some((p) => p && p.length);
-  const running = () => { const d = rbFx.read(ID); return d.run === 1 && d.done !== 1; };
-  function begin() { if (rbFx.on(ID) && !rbFx.read(ID).done && fresh()) rbFx.edit(ID).run = 1; } // looked at when the page loads, so no later moment can start it
-  function end() { Object.assign(rbFx.edit(ID), { run: 0, done: 1 }); saveState(); }
+  // A new Easy game in which nothing has happened yet. What GAME OVER keeps (Vault, games and packs on locked difficulties, spins, serums) does not count.
+  const fresh = () => gameState.bank === DEFAULT_STATE.bank && gameState.difficulty === DEFAULT_STATE.difficulty && gameState.currentTier === 1 && gameState.climbTier === 0 && !activeBattle && !gameState.savedBattle && !packRipState
+    && ["rippedCards", "battleCards", "team", "storagePokemon", "seenDexIds", "beatenDifficulties"].every(empty);
+  const data = () => rbFx.read(ID);
+  const running = () => { const d = data(); return d.run === 1 && d.v === 2 && d.done !== 1; };
+  const welcome = () => { if (gameState.extra) gameState.extra[ID] = { run: 1, v: 2, hi: 1 }; };
+  function begin() { if (rbFx.on(ID) && !data().done && !running() && fresh()) welcome(); } // looked at when the page loads, so no later moment can start it
+  function end() { gameState.extra[ID] = { done: 1 }; saveState(); }
+  function reset() { tour = -1; tourOf = null; lastKey = ""; clearTimeout(timer); }
 
-  // What to do next follows from the game itself, so selling the only card simply points at the packs again.
-  function step() {
-    if (activeBattle || rbDisplay) return 3;
-    if (rbFx.read(ID).fought) return 4;
-    if (!empty("team")) return 3;
-    if (!empty("rippedCards") && !packRipState) return 2;
-    return packRipState || !empty("seenDexIds") ? 1 : 0;
-  }
+  // ---------- what to point at ----------
   const q = (s) => [...document.querySelectorAll(s)].find((e) => !e.disabled && e.getClientRects().length) || null;
-  const nav = (tab) => q(`#nav-bar .nav-btn[data-tab="${tab}"]`);
-  const on = (tab, ...sel) => { if (gameState.activeTab !== tab) return nav(tab); for (const s of sel) { const e = q("#screen " + s); if (e) return e; } return null; };
-  function target(i) {
-    const keep = gameState.activeTab === "shop" && q("#screen .rbx-keep, #screen .btn-keep");
-    if (i === 0) return on("shop", ".pack-stage .btn-iridescent");
-    if (i === 1) return keep || (tour >= 0 ? nav("ripped") : on("shop", ".pack-stage .btn-iridescent"));
-    if (i === 2) return on("ripped", ".inv-tile .btn-mini.accent") || nav("team");
-    return on("battle", ".move-btn", '[onclick="startBattle()"]', ".rbmap-tile"); // the map replaces the ENTER button
+  const nav = (tab) => q(`#nav-bar .nav-btn[data-tab="${tab}"]`), at = (tab) => gameState.activeTab === tab;
+  const RIP = "#screen .pack-stage > .btn-iridescent", FIGHT = '#screen [onclick="startBattle()"], #screen .rbmap-tile'; // the map replaces the ENTER button
+  const pulled = () => at("shop") && Boolean(document.querySelector("#screen .rbm-grid") || (packRipState && packRipState.phase !== "tearing")); // several cards at once: the grid, without packRipState
+  const keep = () => q("#screen .rbx-keep, #screen .rbm-all .btn-keep") || q("#screen .rip-stage .btn-keep");
+  function cheaper() { // the dearest pack the player can buy
+    const i = PACK_TIERS.findLastIndex((p) => canBuyPack(p.price) && gameState.bank >= p.price);
+    return i < 0 ? null : document.querySelectorAll("#screen .pack-chip")[i] || null;
+  }
+  function strongest() { // the same reckoning as the game's damage
+    const b = activeBattle, me = b && b.playerPkmn, foe = b && b.enemyPkmn, tiles = [...document.querySelectorAll("#screen .move-btn")];
+    if (!me || !foe) return null;
+    const worth = (m) => { const r = (TYPE_CHART[m.type] || {})[foe.type]; return m.power * m.acc * (r === undefined ? 1 : r) * (m.type === me.type ? 1.5 : 1) * (m.category === "physical" ? me.atk / foe.def : me.spc / foe.spc); };
+    return tiles.map((e, i) => [e, me.moves[i]]).filter(([e, m]) => m && !e.disabled).sort((x, y) => worth(y[1]) - worth(x[1])).map((x) => x[0])[0] || null;
   }
 
-  function draw() {
-    document.querySelectorAll(".rbg-hit").forEach((e) => e.classList.remove("rbg-hit"));
-    const old = document.getElementById("rbg-bar"); if (old) old.remove();
-    if (!rbFx.on(ID) || (tour < 0 && !running())) return;
-    if (tour < 0) {
-      if (activeBattle && !rbFx.read(ID).fought) rbFx.edit(ID).fought = 1;
-      if (gameState.climbTier >= TUNE.climbDone) return end();
+  // ---------- the steps: [number, text, button, title] ----------
+  const SELL = "SELL pays cash right away. KEEP saves the card, so it can fight for you.";
+  const PP = () => `Each use costs 1 PP, and used PP stays used. ${rbFx.on("items") ? "ITEMS can heal, but that takes your turn." : "Items on TEAM help between fights."}`;
+  const MOVE = "Every move has a type. Water beats Fire, Grass beats Water. The ring shows your strongest one.";
+  const foes = () => `Tap ${document.querySelector("#screen .rbmap-tile") || !at("battle") ? "FIGHT" : "ENTER"} to face the foes of Tier ${rbTopTier()}, one after the other. More monsters in your team make it easier.`;
+  const INFO = ["Every win pays battle cards, and each new tier pays items too. Battle cards can't fight: sell or fuse them on B-CARDS.",
+    "Win a tier to open the next one. Tiers 4, 7 and 10 are checkpoints: once you reach one, you can start there again in this climb."];
+
+  // What to do next follows from the game itself, so selling the only card or losing the fight simply points at the packs again.
+  function now() {
+    if (gameState.climbTier >= 1) return activeBattle || rbDisplay || packRipState || fusionAnimState ? null : data().seen ? [LAST, INFO[1], at("battle") ? q(FIGHT) : nav("battle")] : [PRIZE, INFO[0], at("battleCards") ? null : nav("battleCards")];
+    if (pulled()) return [1, SELL, keep()];
+    if (packRipState) return at("shop") ? [1, SELL, null] : [1, "Your new card is waiting on PACKS.", nav("shop")];
+    if (activeBattle || rbDisplay) {
+      const used = !activeBattle || (activeBattle.log || []).length > 1;
+      return at("battle") ? [used ? 5 : 4, used ? PP() : MOVE, strongest()] : [used ? 5 : 4, "Your fight is waiting. Open BATTLE.", nav("battle")];
     }
-    const pulling = packRipState && gameState.activeTab === "shop";
-    if (pulling && lastKey !== "pull") { lastKey = "pull"; document.getElementById("screen").scrollTop = 0; } // undo the scroll to the RIP button
-    if (pulling && packRipState.phase === "tearing") return;
-    const i = tour >= 0 ? tour : step(), last = i === STEPS.length - 1;
-    // The bar stands above the screen, so it covers nothing. The pull screen needs the full height: there only the ring shows.
-    if (!pulling) document.getElementById("screen").insertAdjacentHTML("beforebegin", `<div id="rbg-bar" role="region" aria-label="Guide"><i aria-label="Step ${i + 1} of ${STEPS.length}">${i + 1}/${STEPS.length}</i><b>${STEPS[i]}</b>
-      ${last ? `<button class="btn-mini" onclick="rbFx.guide.skip()">DONE</button>` : `${tour >= 0 ? `<button class="btn-mini" onclick="rbFx.guide.next()">NEXT</button>` : ""}<button class="btn-mini" onclick="rbFx.guide.skip()">SKIP</button>`}</div>`);
-    const hit = target(i);
+    if (document.querySelector("#rb-broke-banner, #rb-hope-banner")) return null; // GAME OVER or the last chance: the game says what to do
+    const up = (p) => !p.isFainted;
+    if (gameState.team.some(up)) return at("battle") ? [3, foes(), q(FIGHT)] : [3, "Your team is ready. Open BATTLE to put it to work.", nav("battle")];
+    if (!empty("rippedCards")) return at("ripped") ? [2, "Tap TO TEAM and this card becomes a monster. Your team has room for 6.", q('#screen .inv-tile [onclick^="convertCardToPokemon"]')] : [2, "Cards you keep wait on RIPPED. Open it to turn one into a monster.", nav("ripped")];
+    const resting = gameState.team.length < 6 && gameState.storagePokemon.find(up);
+    if (resting) return at("team") ? [2, "This monster rests in STORAGE. Tap TO TEAM to take it along.", q(`#screen [onclick="moveToTeam('${resting.uid}')"]`)] : [2, "You have a monster in STORAGE. Open TEAM to take it along.", nav("team")];
+    const again = !empty("team") ? "Your team fainted. Rip a pack and tap KEEP for a new fighter." : !empty("seenDexIds") ? "You need a monster to fight. Rip another pack and tap KEEP." : "";
+    if (!at("shop")) return [0, again || "All your cards come from PACKS. Open it to rip one.", nav("shop")];
+    const rip = q(RIP), other = rip ? null : cheaper();
+    if (rip) return [0, again || "Tap RIP PACK. There is one monster card in every pack, and a lucky one is worth far more than you paid.", rip];
+    return other ? [0, "You can't buy this pack yet. Pick a cheaper one up here.", other] : [0, "No cash for a pack? Sell cards on RIPPED or B-CARDS, or heal your team on TEAM.", null, "Short on cash"];
+  }
+  function shown() { // a replay explains the same steps, points at the place and leaves the game as it is
+    const go = (tab, find) => (at(tab) ? find() : nav(tab)), i = tour, fight = Boolean(activeBattle && at("battle"));
+    return [i, ["Tap RIP PACK on PACKS. There is one monster card in every pack, and a lucky one is worth far more than you paid.", SELL, "On RIPPED, tap TO TEAM and a card becomes a monster. Your team has room for 6.",
+      "On BATTLE, pick your next fight. You face the foes one after the other, so more monsters in your team make it easier.", fight ? MOVE : "Every move has a type. Water beats Fire, Grass beats Water. Pick the one that hits hardest.", PP(), ...INFO][i],
+      i === 0 ? go("shop", () => q(RIP)) : i === 1 ? go("shop", keep) : i === 2 ? go("ripped", () => q('#screen .inv-tile [onclick^="convertCardToPokemon"]'))
+        : i === 4 || i === 5 ? go("battle", () => (i === 4 ? strongest() : q("#screen .rbi-open"))) : i === PRIZE ? go("battleCards", () => null) : go("battle", () => q(FIGHT))];
+  }
+
+  // ---------- the coach box ----------
+  function draw() {
+    if (tour >= 0 && tourOf !== gameState) reset(); // another game was loaded
+    document.querySelectorAll(".rbg-hit").forEach((e) => e.classList.remove("rbg-hit"));
+    let bar = document.getElementById("rbg-bar");
+    const v = !rbFx.on(ID) || due() ? null : tour >= 0 ? shown() : running() ? now() : null;
+    const toasts = document.getElementById("toast-wrap");
+    if (!v) { if (bar) { bar.remove(); toasts.style.top = ""; } return; }
+    const [i, text, hit, title] = v, screen = document.getElementById("screen"), pull = Boolean(at("shop") && (packRipState || pulled())), next = tour >= 0 || i >= PRIZE;
+    if (!bar) { // it stands above the screen, so it covers nothing
+      bar = document.createElement("div"); bar.id = "rbg-bar"; bar.setAttribute("role", "region"); bar.setAttribute("aria-label", "Tutorial"); screen.before(bar);
+    }
+    bar.className = pull ? "tight pull" : (activeBattle || rbDisplay) && at("battle") ? "tight" : "";
+    const html = `<b><i aria-label="Step ${i + 1} of ${TITLES.length}">${i + 1}/${TITLES.length}</i> ${title || TITLES[i]}</b><p aria-live="polite">${text}</p><div>${next ? `<button class="btn-mini go" onclick="rbFx.guide.next()">NEXT</button>` : ""}<button class="btn-mini" onclick="rbFx.guide.skip()" aria-label="Skip the tutorial">SKIP</button></div>`;
+    if (bar.rbgHtml !== html) { bar.rbgHtml = html; bar.innerHTML = html; }
+    toasts.style.top = getComputedStyle(bar).position === "fixed" ? "" : `${bar.offsetTop + bar.offsetHeight + 6}px`; // the short messages come below the box
+    if (pull && lastKey !== "pull") { lastKey = "pull"; screen.scrollTop = 0; } // undo the scroll to the RIP button
+    const moves = bar.className === "tight" && !(hit && hit.closest("#screen")) && screen.querySelector(".move-grid"); // a replay in a fight: the moves stay in reach
+    if (moves && lastKey !== "moves" + i) { lastKey = "moves" + i; moves.scrollIntoView({ block: "nearest" }); }
     if (!hit) return;
     hit.classList.add("rbg-hit");
+    if (moves) return;
     const key = `${i}|${gameState.activeTab}|${hit.className}`;
-    if (!pulling && key !== lastKey) { lastKey = key; if (hit.closest("#screen") && !hit.closest(".pack-stage")) hit.scrollIntoView({ block: "nearest" }); } // once per step, then the player scrolls freely
+    if (!pull && key !== lastKey) { lastKey = key; if (hit.closest("#screen") && !hit.matches(RIP)) hit.scrollIntoView({ block: "nearest", inline: "nearest" }); } // once per step, then the player scrolls freely
   }
-  const baseHud = updateHUD, baseRestart = rbStartNewGame;
-  updateHUD = function () { baseHud(); draw(); };
-  rbStartNewGame = function (vault) { // a new game after going broke is not a new player
-    if (!rbFx.on(ID)) return baseRestart(vault);
-    const before = gameState, keep = running() ? { run: 1 } : { done: 1 };
+
+  // ---------- the two cards ----------
+  function due() { // which card has to come, whatever is on screen right now
+    if (!rbFx.on(ID) || tour >= 0 || !running()) return "";
+    const d = data(), n = gameState.climbTier;
+    return d.hi ? "hi" : n >= TUNE.climbDone || (n >= 1 && d.seen >= 2) ? "end" : "";
+  }
+  const isOpen = () => document.getElementById("modal-backdrop").classList.contains("open");
+  const quiet = () => !isOpen() && !activeBattle && !rbBattleBusy && !rbDisplay && !packRipState && !fusionAnimState && !gameState.vaultTour && !document.querySelector("#screen .rbm-grid, #rb-broke-banner");
+  function soon() { // after everything else of this moment; every redraw and every closed window looks again
+    clearTimeout(timer);
+    if (due()) timer = setTimeout(() => {
+      if (due() === "hi" && !fresh()) { end(); return draw(); } // played on with the tutorial switched off
+      if (due() && quiet()) card(due());
+    }, 0);
+  }
+  function card(kind) {
+    const big = (label, act, gold) => `<button class="btn ${gold ? "btn-gold" : ""}" onclick="rbFx.guide.${act}()">${label}</button>`;
+    openModal(kind === "hi" ? `<div id="rbg-hi" class="rbg-card"><div class="section-title">WELCOME TO RIP &amp; BATTLE!</div>
+      <p>Rip packs, keep the best monsters and fight your way up 10 tiers. You start with ${formatMoney(gameState.bank)}.</p><p class="muted">We'll show you how while you play.</p>
+      <div class="rbg-row">${big("START", "start", true)}${big("SKIP TUTORIAL", "skip")}</div></div>`
+      : `<div id="rbg-end" class="rbg-card"><div class="section-title">YOU'RE READY!</div><div class="rbg-list">
+      <p><b>Your goal</b>Beat Tier 10 to unlock the next difficulty.</p>
+      ${rbFx.on("shop") ? `<p><b>Need a hand?</b>ITEMS on the PACKS page sells potions${rbFx.on("wheel") ? " and wheel spins" : ""}.</p>` : ""}
+      <p><b>Watch your cash</b>No money for a pack and no monster that can win means GAME OVER.</p>
+      <p><b>See this again</b>Tap ☰ at the top, then Tutorial.</p></div>
+      <div class="rbg-row">${big("LET'S PLAY", "close", true)}</div></div>`);
+    rbHoldTaps(document.querySelector("#modal-content .rbg-row")); // it may open under a double tap
+  }
+
+  const baseHud = updateHUD, baseRestart = rbStartNewGame, baseClose = closeModal;
+  updateHUD = function () { baseHud(); draw(); soon(); };
+  closeModal = function (...a) {
+    const e = window.event, beside = Boolean(e && e.type === "click" && e.target && e.target.id === "modal-backdrop") && isOpen(), kind = due();
+    if (beside && kind === "hi" && document.getElementById("rbg-hi")) return; // a stray tap is no answer: SKIP is there for that
+    if (beside && kind === "end" && document.getElementById("rbg-end")) end();
+    const r = baseClose.apply(this, a);
+    soon();
+    return r;
+  };
+  rbStartNewGame = function (vault) { // every new game starts with the welcome card
+    const before = gameState;
+    reset();
     baseRestart(vault);
-    if (gameState === before) return;
-    gameState.extra = { ...gameState.extra, [ID]: keep };
-    saveState(); renderActiveTab();
+    if (gameState === before || !rbFx.on(ID)) return;
+    welcome(); saveState(); renderActiveTab();
   };
 
-  function go(i) { tour = i; lastKey = ""; gameState.activeTab = TABS[i]; closeModal(); renderActiveTab(); }
+  const leave = () => { closeModal(); rbVaultTourHold(); }; // a double tap must not press what stands behind the button
   rbFx.guide = {
-    skip() { playSfx("click"); if (tour >= 0) tour = -1; else end(); draw(); },
-    next() { playSfx("click"); go(Math.min(STEPS.length - 1, tour + 1)); },
-    replay() { if (running()) end(); go(0); },
+    start() { if (due() !== "hi") return; playSfx("click"); const d = rbFx.edit(ID); delete d.hi; saveState(); leave(); draw(); },
+    skip() { playSfx("click"); if (tour >= 0) reset(); else if (running()) end(); if (document.getElementById("rbg-hi") && isOpen()) closeModal(); rbVaultTourHold(); draw(); },
+    next() {
+      playSfx("click");
+      if (tour >= LAST) { reset(); draw(); return card("end"); }
+      if (tour >= 0) tour++; else if (running() && gameState.climbTier >= 1) { const d = rbFx.edit(ID); d.seen = d.seen ? 2 : 1; saveState(); }
+      draw(); soon();
+    },
+    close() { playSfx("click"); if (due() === "end") end(); leave(); draw(); },
+    replay() { if (running()) end(); reset(); tour = 0; tourOf = gameState; closeModal(); draw(); },
   };
-  rbFx.hub(ID, "Guide", "?", rbFx.guide.replay, null, 90);
+  rbFx.hub(ID, "Tutorial", "?", rbFx.guide.replay, null, 90);
 
   const css = document.createElement("style");
   css.textContent = `
-  #rbg-bar { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-height: 52px; padding: 4px 6px 4px 12px; margin: 8px 12px 0; border-radius: 14px; border: 1.5px solid var(--gold); background: rgba(14,22,46,0.96); color: #fff; }
-  #rbg-bar i { font: 800 0.82rem var(--font-head); color: var(--gold); } #rbg-bar b { flex: 1; font: 800 0.98rem var(--font-head); }
-  #rbg-bar .btn-mini { min-width: 60px; min-height: 44px; }
+  #app-shell #rbg-bar { position: relative; z-index: 6; flex-shrink: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 10px; align-items: center; min-height: 0; margin: 8px 12px 0; padding: 7px 7px 7px 12px; border-radius: 14px; border: 1.5px solid var(--gold); background: rgba(14,22,46,0.97); color: #fff; }
+  #rbg-bar b { font: 800 0.98rem/1.2 var(--font-head); } #rbg-bar i { font-style: normal; font-size: 0.82rem; color: var(--gold); margin-right: 3px; }
+  #rbg-bar p { grid-column: 1; margin: 2px 0 0; font-size: 0.86rem; line-height: 1.32; color: #dbe6ff; }
+  #rbg-bar div { grid-column: 2; grid-row: 1 / 3; display: grid; gap: 6px; }
+  #rbg-bar .btn-mini { min-width: 60px; min-height: 44px; } #rbg-bar .go { background: linear-gradient(180deg, #ffe08a, #e0a020); border-color: #fff0b8; color: #221500; text-shadow: none; }
+  #app-shell #rbg-bar.tight { margin-top: 5px; padding: 4px 5px 4px 10px; }
+  #rbg-bar.tight b { font-size: 0.88rem; } #rbg-bar.tight p { margin-top: 0; font-size: 0.8rem; line-height: 1.25; }
+  #rbg-bar.pull ~ #screen .rbx-title { display: none; } /* its room goes to the box */
+  @media (max-height: 800px) { #rbg-bar ~ #screen .pack-stage .pull-range-row { display: none; } #rbg-bar.tight ~ #screen .fighter-sprite-box { width: 72px; height: 72px; } } /* both are back when the tutorial is over */
+  @media (max-height: 700px) { #rbg-bar.tight ~ #screen .fighter-sprite-box { width: 56px; height: 56px; } #rbg-bar.tight ~ #screen .battle-log-box { height: 34px; min-height: 34px; max-height: 34px; padding: 4px 9px; } }
+  @media (max-height: 520px) { .rbg-list { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; } #app-shell .rbg-card p { margin-bottom: 7px; font-size: 0.84rem; line-height: 1.3; } .rbg-row { margin-top: 8px; } }
+  @media (max-height: 520px) and (min-width: 800px) { /* phone held sideways: beside the game, except in a fight, which is wide itself */
+    #app-shell #rbg-bar:not(.tight), #app-shell #rbg-bar.pull { position: fixed; left: calc(50% + 226px); top: 54px; width: min(230px, 50vw - 232px); margin: 0; padding: 10px; display: block; }
+    #rbg-bar:not(.tight) div, #rbg-bar.pull div { margin-top: 9px; } #app-shell:has(#modal-backdrop.open) #rbg-bar { visibility: hidden; }
+  }
   .rbg-hit { outline: 3px solid var(--gold) !important; outline-offset: 2px; scroll-margin: 22px; animation: rbgPulse 1.2s ease-in-out infinite; }
-  .nav-btn.rbg-hit { outline-offset: -3px; border-radius: 12px; }
+  .nav-btn.rbg-hit, .pack-chip.rbg-hit { outline-offset: -3px; } .nav-btn.rbg-hit { border-radius: 12px; }
+  .rbg-card { text-align: center; } .rbg-card .section-title { justify-content: center; font-size: 1.05rem; } .rbg-card p { margin-bottom: 11px; line-height: 1.45; font-size: 0.95rem; } .rbg-card p b { display: block; color: var(--gold); font-family: var(--font-head); }
+  .rbg-row { display: grid; gap: 9px; margin-top: 14px; } .rbg-row .btn { width: 100%; min-height: 50px; }
   @keyframes rbgPulse { 50% { outline-color: #fff; box-shadow: 0 0 22px 4px rgba(255,207,77,0.75); } }
   @media (prefers-reduced-motion: reduce) { .rbg-hit { animation: none; box-shadow: 0 0 16px 3px rgba(255,207,77,0.6); } }`;
   document.head.appendChild(css);
-  begin(); draw();
+  begin(); draw(); soon();
 })();
 </script>
 <script id="rb-fx-binder">// Try-out "Binder" (owner, 2026-12-19): a collection book with pages by type, finish and evolution line.
